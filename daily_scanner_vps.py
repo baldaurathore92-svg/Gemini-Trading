@@ -1,13 +1,17 @@
 #!/usr/bin/env python3
 """Production Daily EOD Scanner for Small VPS (NSE Cash Delivery — Zero F&O Trading).
 
-Strategy: Champion v2 (U5 — 100% Holiday-Clean 909-Day Strict-Partial Audit: PF 3.48 / DD -3.74%)
+Strategy: Champion v2 (U5 — 100% Holiday-Clean 909-Day Strict-Partial Audit: PF 3.18 / DD -4.29%)
 - Universe: Pure Non-F&O Cash Midcaps (>=₹25 Cr, ATR 1.5-5.5%, Deliv% >= 38%) + #1 Gold/Silver ETF (0% STT).
-- Automatically downloads today's NSE Cash Bhavcopy + F&O Bhavcopy (with DATE1 / TradDt holiday-duplicate guards).
+- Automatically downloads today's NSE Cash Bhavcopy + F&O Bhavcopy (with DATE1 / TradDt holiday-duplicate guards) + Official NSE Corporate Actions.
 - Computes Market Breadth Regime (GREEN / YELLOW / RED) + Intra-day & Open-Position 30d Correlation Guard (<=0.55).
+- Enforces EXACT backtest Portfolio Caps:
+  * Max Simultaneous Positions (auto: 3 for <₹75k, 4 for ₹1L, 5 conservative, 6 for ₹5L; override via --max-pos)
+  * Max 2 Commodity ETFs total & never 2 ETFs of the same underlying (GOLD / SILVER)
+  * Free-Cash Cap + Sequential Cash Deduction across Candidate #1 & #2 (pass --free-cash or --open SYM:ENTRY:QTY)
 - Outputs exact ready-to-place orders for tomorrow:
   * Symbol, Type (NON_FO_STOCK / GOLD_SILVER_ETF)
-  * ATR-Risk-Parity Qty (default 1.6% risk / 28% max cap; pass --conservative for 1.1% / 25%)
+  * ATR-Risk-Parity Qty (default 1.6% risk / 28% max cap, capped by Free Cash * 0.99; pass --conservative for 1.1% / 25%)
   * Entry: 09:30 AM Marketable Limit Buy (<= MaxBuy +2.5%; 1-min verified best fill)
   * Strat SL (15:20 Close): Entry - 1.5 * ATR14 | Broker Hard SL-Limit: Entry - 2.0 * ATR14
   * Book 50% & Hard BE Lock: Entry + 2.2 * ATR14 (book 50% qty & move Broker HARD SL to Entry + 0.6%)
@@ -15,6 +19,8 @@ Strategy: Champion v2 (U5 — 100% Holiday-Clean 909-Day Strict-Partial Audit: P
 
 Usage on VPS (cron at 18:30 IST Mon-Fri):
   python3 daily_scanner_vps.py --capital 100000
+  python3 daily_scanner_vps.py --capital 100000 --open RAYMOND:617:40,GOLDBEES:102:200
+  python3 daily_scanner_vps.py --capital 100000 --free-cash 45000 --open RAYMOND:617,GOLDBEES:102
   python3 daily_scanner_vps.py --capital 100000 --conservative   # ultra-safe 1.1% risk mode
   python3 daily_scanner_vps.py --capital 50000 --no-fetch        # scan local SQLite only
 """
@@ -55,6 +61,15 @@ HEADERS = {
     "Accept": "*/*",
     "Referer": "https://www.nseindia.com/",
 }
+
+
+def _default_max_pos(capital: float, conservative: bool = False) -> int:
+    """Exact max simultaneous position cap matching backtest_champion_v2_u5.py."""
+    if capital < 75_000.0:
+        return 3
+    if capital < 250_000.0:
+        return 4
+    return 5 if conservative else 6
 
 
 def _expected_nse_date(now_ist: datetime | None = None) -> date:
@@ -341,12 +356,21 @@ def run_daily_scan(
     max_pos_pct: float = 0.28,
     as_of_dt: str | None = None,
     half_risk: bool = False,
-    open_positions: dict[str, float] | None = None,
+    open_positions: dict[str, tuple[float, int | None]] | dict[str, float] | None = None,
     sync_warnings: list[str] | None = None,
     allow_stale: bool = False,
     live_mode: bool = False,
+    max_pos: int | None = None,
+    free_cash: float | None = None,
 ) -> None:
-    open_positions = open_positions or {}
+    norm_open: dict[str, tuple[float, int | None]] = {}
+    for k, v in (open_positions or {}).items():
+        if isinstance(v, tuple):
+            norm_open[k] = (float(v[0]), int(v[1]) if v[1] is not None else None)
+        else:
+            norm_open[k] = (float(v), None)
+    open_positions_map = norm_open
+    max_pos_eff = max_pos if (max_pos is not None and max_pos > 0) else _default_max_pos(capital, conservative=(risk_pct <= 0.012))
     sync_warnings = list(sync_warnings or [])
     eff_risk = risk_pct * (0.5 if half_risk else 1.0)
     eff_max_pos = max_pos_pct * (0.5 if half_risk else 1.0)
@@ -505,12 +529,64 @@ def run_daily_scan(
     regime = "GREEN" if b20 >= 0.50 else ("YELLOW" if b20 >= 0.35 else "RED")
     gate_open = (regime == "GREEN") and (b50 >= 0.45)
 
+    # Compute deployed value, total equity, free cash, and open ETF counts (100% synced with backtest_champion_v2_u5.py)
+    today_all_idx = today_all.set_index("symbol")
+    deployed_val = 0.0
+    all_have_qty = bool(open_positions_map) and all(q is not None for _, q in open_positions_map.values())
+    if all_have_qty:
+        for osym, (oentry, oqty) in open_positions_map.items():
+            mkt_px = float(today_all_idx.loc[osym, "close"]) if osym in today_all_idx.index else oentry
+            deployed_val += int(oqty or 0) * mkt_px
+
+    if not open_positions_map:
+        avail_cash = float(free_cash) if free_cash is not None else float(capital)
+        tot_eq = max(float(capital), avail_cash) if free_cash is not None else float(capital)
+        cash_note = "100% Free Cash" if free_cash is None else f"Free Cash ₹{avail_cash:,.0f}"
+    elif all_have_qty:
+        if free_cash is not None:
+            avail_cash = float(free_cash)
+            tot_eq = avail_cash + deployed_val
+            cash_note = f"EXACT (Deployed ₹{deployed_val:,.0f} + Free ₹{avail_cash:,.0f})"
+        else:
+            tot_eq = float(capital)
+            avail_cash = max(0.0, tot_eq - deployed_val)
+            cash_note = f"EXACT from Qty (Cap ₹{tot_eq:,.0f} - Deployed ₹{deployed_val:,.0f})"
+    else:
+        if free_cash is not None:
+            avail_cash = float(free_cash)
+            tot_eq = max(float(capital), avail_cash)
+            cash_note = f"EXACT via --free-cash ₹{avail_cash:,.0f}"
+        else:
+            est_locked = float(capital) * min(1.0, len(open_positions_map) / max(max_pos_eff, 1))
+            tot_eq = float(capital)
+            avail_cash = max(0.0, tot_eq - est_locked)
+            cash_note = f"ESTIMATED (~₹{avail_cash:,.0f} free)"
+            sync_warnings.append(
+                f"CASH ESTIMATE: --open has {len(open_positions_map)} position(s) without :QTY and no --free-cash; "
+                f"estimated Free Cash ≈ ₹{avail_cash:,.0f}. Pass --free-cash <INR> or --open SYM:ENTRY:QTY for exact sizing!"
+            )
+
+    slots_left = max(0, max_pos_eff - len(open_positions_map))
+    open_etf_count = 0
+    open_etf_keys: set[str] = set()
+    for osym in open_positions_map:
+        otype = etf_type_map.get(osym, "STOCK")
+        if otype != "STOCK":
+            open_etf_count += 1
+            okey = etf_key_map.get(osym, "")
+            if okey:
+                open_etf_keys.add(okey)
+
     lines: list[str] = []
     lines.append("=" * 88)
     mode_lbl = f" | Risk {eff_risk*100:.2f}%"
     if half_risk:
         mode_lbl += " (HALF-RISK)"
-    lines.append(f"NSE DAILY CASH SCANNER — Champion v2 (U5: PF 3.43 / DD -4.29%) | Date: {latest_dt} | Cap: ₹{capital:,.0f}{mode_lbl}")
+    lines.append(f"NSE DAILY CASH SCANNER — Champion v2 (U5: PF 3.18 / DD -4.29%) | Date: {latest_dt} | Cap: ₹{tot_eq:,.0f}{mode_lbl}")
+    lines.append(
+        f"Portfolio -> Open Slots: {len(open_positions_map)}/{max_pos_eff} ({slots_left} free) | "
+        f"Free Cash: ₹{avail_cash:,.0f} [{cash_note}]"
+    )
     lines.append(
         f"Breadth -> EMA20: {b20*100:.1f}% | EMA50: {b50*100:.1f}% | Regime: {regime} | "
         f"Gate: {'OPEN ✅' if gate_open else 'CLOSED 🛑 (Keep Cash in LiquidBees)'}"
@@ -526,10 +602,9 @@ def run_daily_scan(
     lines.append("=" * 88)
 
     # --- Monitor currently open positions for Institutional Delivery Dump, Crash Shield, BE Shift & Corporate Actions ---
-    if open_positions:
+    if open_positions_map:
         lines.append("\n[OPEN POSITION HEALTH CHECK]")
-        today_all_idx = today_all.set_index("symbol")
-        for osym, oentry in open_positions.items():
+        for osym, (oentry, oqty) in open_positions_map.items():
             if osym not in today_all_idx.index:
                 lines.append(f"  - {osym}: not found in today's Bhavcopy (check symbol / trading halt).")
                 continue
@@ -554,7 +629,26 @@ def run_daily_scan(
             elif (cls / oentry - 1.0) >= 0.015 and r1 <= -1.5 and dx >= 1.5 and cls < vw and not bool(r["ca_flag"]):
                 alerts.append("🚨 PROFIT DELIVERY DUMP (P2) -> EXIT T+1 09:30")
             status = " | ".join(alerts) if alerts else "HOLD ✅"
-            lines.append(f"  - {osym}: Close={cls:.2f} (vs Entry {oentry:.2f} = {pnl_pct:+.2f}%) | 1d={r1:+.1f}% | DelivX={dx:.2f}x -> {status}")
+            qty_txt = f" | Qty={oqty} (₹{oqty * cls:,.0f})" if oqty is not None else ""
+            lines.append(f"  - {osym}: Close={cls:.2f} (vs Entry {oentry:.2f} = {pnl_pct:+.2f}%){qty_txt} | 1d={r1:+.1f}% | DelivX={dx:.2f}x -> {status}")
+
+    # Enforce Portfolio Slot Cap & Minimum Free Cash BEFORE recommending any new buys!
+    min_order = min(10_000.0, tot_eq * 0.10)
+    if slots_left <= 0:
+        lines.append(f"\n🛑 MAX POSITIONS REACHED ({len(open_positions_map)}/{max_pos_eff} open) — No new Buy orders today! Wait for an open trade to exit.")
+        report = "\n".join(lines)
+        print(report)
+        _send_telegram_if_configured(report)
+        return
+    if avail_cash * 0.99 < min_order:
+        lines.append(
+            f"\n🛑 INSUFFICIENT FREE CASH (₹{avail_cash:,.0f} available < min order ₹{min_order:,.0f}) — "
+            "No new Buy orders today! Wait for cash to free up."
+        )
+        report = "\n".join(lines)
+        print(report)
+        _send_telegram_if_configured(report)
+        return
 
     today["etf_type"] = today["symbol"].map(etf_type_map).fillna("STOCK")
     today["etf_key"] = today["symbol"].map(etf_key_map).fillna("")
@@ -606,8 +700,8 @@ def run_daily_scan(
 
     cands = pd.concat([stks, etfs]) if not etfs.empty else stks
     # Exclude already-held symbols
-    if open_positions and not cands.empty:
-        cands = cands[~cands["symbol"].isin(open_positions.keys())].copy()
+    if open_positions_map and not cands.empty:
+        cands = cands[~cands["symbol"].isin(open_positions_map.keys())].copy()
 
     if cands.empty or not gate_open:
         if not gate_open and not cands.empty:
@@ -619,25 +713,38 @@ def run_daily_scan(
         _send_telegram_if_configured(report)
         return
 
-    # Score & sequentially pick up to 2 candidates with 30-day Pairwise Correlation Guard
-    # (checks against BOTH open_positions AND already-picked today's Candidate #1!)
+    # Score & sequentially pick up to min(2, slots_left) candidates with:
+    # 1) ETF Cap (max 2 ETFs total, never 2 ETFs of same underlying)
+    # 2) 30-day Pairwise Correlation Guard (<=0.55 against open_positions + already picked today)
+    # 3) Exact Backtest Free-Cash Cap (alloc <= avail_cash * 0.99, min_order, sequential cash deduction!)
     cands["score"] = cands["deliv_ratio"] * cands["trdsz_ratio"]
     cands = cands.sort_values("score", ascending=False)
 
     recent_dts = sorted(df["dt"].unique())[-31:]
-    sub_syms = set(cands["symbol"]) | set(open_positions.keys())
+    sub_syms = set(cands["symbol"]) | set(open_positions_map.keys())
     piv = (
         df[df["dt"].isin(recent_dts) & df["symbol"].isin(sub_syms)]
         .pivot(index="dt", columns="symbol", values="close")
         .pct_change(fill_method=None)
     )
 
-    picked_rows = []
-    active_syms = list(open_positions.keys())
+    max_today = min(2, slots_left)
+    out_rows = []
+    active_syms = list(open_positions_map.keys())
+    rem_cash = avail_cash
     for _, r in cands.iterrows():
-        if len(picked_rows) >= 2:
+        if len(out_rows) >= max_today:
             break
         sym = str(r["symbol"])
+        if r["type"] == "GOLD_SILVER_ETF":
+            if open_etf_count >= 2:
+                lines.append(f"  [ETF CAP] Skipped {sym} (already holding {open_etf_count}/2 Commodity ETFs)")
+                continue
+            ekey = str(r["etf_key"])
+            if ekey and ekey in open_etf_keys:
+                lines.append(f"  [ETF DUP] Skipped {sym} (already holding {ekey} ETF)")
+                continue
+
         blocked_by = None
         if sym in piv.columns:
             for osym in active_syms:
@@ -649,39 +756,41 @@ def run_daily_scan(
         if blocked_by:
             lines.append(f"  [CORR GUARD] Skipped {sym} (30d corr={blocked_by[1]:.2f} > 0.55 with {blocked_by[0]})")
             continue
-        picked_rows.append(r)
-        active_syms.append(sym)
 
-    if not picked_rows:
-        lines.append("\nAll matching candidates were blocked by the 30-day Correlation Guard (>0.55). Keep idle cash in LiquidBees.")
-        report = "\n".join(lines)
-        print(report)
-        _send_telegram_if_configured(report)
-        return
-
-    out_rows = []
-    for r in picked_rows:
         cls = float(r["close"])
         atr = float(r["atr14"])
         strat_sl_dist = 1.5 * atr
         hard_sl_dist = 2.0 * atr
-        qty_risk = int((capital * eff_risk) / max(strat_sl_dist, cls * 0.01))
-        qty_cap = int((capital * eff_max_pos) / cls)
-        qty = min(qty_risk, qty_cap)
-        if qty <= 0:
-            lines.append(f"  [SKIP] {r['symbol']} (Close ₹{cls:,.2f} too high for ₹{capital:,.0f} capital -> Qty=0)")
-            continue
+        qty_risk = int((tot_eq * eff_risk) / max(strat_sl_dist, cls * 0.01))
+        alloc_cap = min(qty_risk * cls, tot_eq * eff_max_pos, rem_cash * 0.99)
+        qty = int(alloc_cap / cls)
         pos_val = qty * cls
+        if qty <= 0 or pos_val < min_order:
+            lines.append(
+                f"  [SKIP CASH/SIZE] {sym} (Close ₹{cls:,.2f} -> Qty={qty}, Val ₹{pos_val:,.0f} < min ₹{min_order:,.0f} | Free Cash ₹{rem_cash:,.0f})"
+            )
+            continue
+
+        cash_capped = (rem_cash * 0.99) < min(qty_risk * cls, tot_eq * eff_max_pos)
+        rem_cash = max(0.0, rem_cash - pos_val)
+        active_syms.append(sym)
+        if r["type"] == "GOLD_SILVER_ETF":
+            open_etf_count += 1
+            if str(r["etf_key"]):
+                open_etf_keys.add(str(r["etf_key"]))
+
         d6m = float(r["dist_hi120"]) * 100.0 if pd.notna(r["dist_hi120"]) else 0.0
         note = "OK" if pos_val >= 12_000 else "SMALL(<12k DP)"
+        if cash_capped:
+            note += " | Cash-Capped"
         if -15.0 <= d6m <= -5.0 and 1.5 <= float(r["deliv_ratio"]) <= 2.5:
             note += " | A+ SweetSpot"
-        if str(r["symbol"]) in upcoming_ca_map:
-            nxt_dt, nxt_sub = upcoming_ca_map[str(r["symbol"])][0]
+        if sym in upcoming_ca_map:
+            nxt_dt, nxt_sub = upcoming_ca_map[sym][0]
             note += f" | ⚠️ CA {nxt_dt} ({nxt_sub[:18]})"
         out_rows.append(
             {
-                "Symbol": r["symbol"],
+                "Symbol": sym,
                 "Type": r["type"],
                 "Close": round(cls, 2),
                 "ATR%": round(float(r["atr_pct"]) * 100, 2),
@@ -699,14 +808,18 @@ def run_daily_scan(
         )
 
     if not out_rows:
-        lines.append("\nNo affordable candidates (Qty >= 1) for current capital.")
+        lines.append("\nNo candidates qualified after Correlation / ETF / Free-Cash filters. Keep idle cash in LiquidBees.")
         report = "\n".join(lines)
         print(report)
         _send_telegram_if_configured(report)
         return
 
-    lines.append("\nTop Candidates (Max 2/day | Skip if tomorrow 09:30 AM price gaps > +2.5% or < -4.0%):")
+    lines.append(
+        f"\nTop Candidates (Picked {len(out_rows)}/{max_today} allowed today | Slots after buy: "
+        f"{len(open_positions_map) + len(out_rows)}/{max_pos_eff} | Skip if 09:30 gap > +2.5% or < -4.0%):"
+    )
     lines.append(pd.DataFrame(out_rows).to_string(index=False))
+    lines.append(f"Remaining Free Cash after these orders: ₹{rem_cash:,.0f} (keep in LIQUIDBEES / LIQUIDCASE)")
     lines.append("\nExecution Rules for Tomorrow (Champion v2 U5 — Clean 909-Day + Upstox 1-Min Verified):")
     lines.append("  1. Entry: 09:30 AM Marketable Limit Buy (LTP+0.10%, <=MaxBuy). Skip if >8x news/circuit frenzy spike.")
     lines.append("  2. Pre-Buy Check: No Qtr Result/Board Meeting in next 3 days, Circuit >= 10%, Spread <= 0.15%.")
@@ -715,7 +828,7 @@ def run_daily_scan(
     lines.append("  5. At Book50% (+2.2 ATR): Book 50% Qty & move Broker HARD SL-Limit of remaining 50% to Entry * 1.006!")
     lines.append("  6. Runner Target: Let remaining risk-free 50% ride to Target (+5.5 ATR) | Max Hold: 50 Trading Days (exit 1d before Qtr Result).")
     lines.append("  7. Crash Shield: If evening Breadth20 drops < 35% (RED) -> Exit underwater open trades next morning at 09:30 AM (T+1).")
-    lines.append("  8. Mid-Trade Dump: Pass --open SYM:ENTRY daily -> If 🚨 INST. or PROFIT DELIVERY DUMP triggers, exit at 09:30 AM (T+1).")
+    lines.append("  8. Mid-Trade Dump: Pass --open SYM:ENTRY:QTY daily -> If 🚨 INST. or PROFIT DELIVERY DUMP triggers, exit at 09:30 AM (T+1).")
     lines.append("  9. Drawdown Throttle: After 2 consecutive SLs or >2% DD -> run with --half-risk until 1 win recovers.")
 
     report = "\n".join(lines)
@@ -741,33 +854,46 @@ def _send_telegram_if_configured(text: str) -> None:
         print(f"[TELEGRAM WARN] Failed to send Telegram alert: {exc}", file=sys.stderr)
 
 
-def _parse_open_arg(raw: str | None) -> dict[str, float]:
-    out: dict[str, float] = {}
+def _parse_open_arg(raw: str | None) -> dict[str, tuple[float, int | None]]:
+    out: dict[str, tuple[float, int | None]] = {}
     if not raw:
         return out
     for part in raw.split(","):
         part = part.strip()
         if not part:
             continue
-        if ":" not in part:
-            raise ValueError(f"Invalid --open item '{part}'. Use SYMBOL:PRICE format, e.g. RAYMOND:617,GOLDBEES:102")
-        sym, px_str = part.split(":", 1)
+        fields = [f.strip() for f in part.split(":")]
+        if len(fields) not in (2, 3) or not fields[0]:
+            raise ValueError(
+                f"Invalid --open item '{part}'. Use SYMBOL:PRICE or SYMBOL:PRICE:QTY, e.g. RAYMOND:617:40,GOLDBEES:102:200"
+            )
+        sym = fields[0].upper()
         try:
-            px = float(px_str.strip())
+            px = float(fields[1])
         except ValueError as exc:
             raise ValueError(f"Invalid price in --open item '{part}'. Use plain numbers without commas.") from exc
         if px <= 0:
             raise ValueError(f"Price must be > 0 in --open item '{part}'.")
-        out[sym.strip().upper()] = px
+        qty: int | None = None
+        if len(fields) == 3 and fields[2] != "":
+            try:
+                qty = int(float(fields[2]))
+            except ValueError as exc:
+                raise ValueError(f"Invalid qty in --open item '{part}'.") from exc
+            if qty <= 0:
+                raise ValueError(f"Qty must be > 0 in --open item '{part}'.")
+        out[sym] = (px, qty)
     return out
 
 
 def main() -> None:
     p = argparse.ArgumentParser()
-    p.add_argument("--capital", type=float, default=100_000.0, help="Total trading capital in INR")
+    p.add_argument("--capital", type=float, default=100_000.0, help="Total trading capital (equity) in INR")
+    p.add_argument("--free-cash", type=float, default=None, help="Exact available free cash in INR (auto-computed if --open uses SYM:ENTRY:QTY)")
+    p.add_argument("--max-pos", type=int, default=None, help="Max simultaneous open positions (auto: 3 <₹75k, 4 ₹1L, 5 conservative, 6 ₹5L)")
     p.add_argument("--conservative", action="store_true", help="Ultra-safe 1.1% risk / 25% cap mode (instead of default U5 1.6% / 28%)")
     p.add_argument("--half-risk", action="store_true", help="Drawdown throttle: cut risk 50% after 2 consecutive losses or >2% DD")
-    p.add_argument("--open", type=str, default=None, help="Open positions for dump/corr check, e.g. RAYMOND:617,GOLDBEES:102")
+    p.add_argument("--open", type=str, default=None, help="Open positions, e.g. RAYMOND:617:40,GOLDBEES:102:200 (QTY optional)")
     p.add_argument("--no-fetch", action="store_true", help="Skip downloading new NSE files (offline DB inspection)")
     p.add_argument("--allow-stale", action="store_true", help="Override Stale Cash / Stale F&O safety blocks (use with caution)")
     p.add_argument("--date", type=str, default=None, help="Optional YYYY-MM-DD historical scan date")
@@ -775,6 +901,10 @@ def main() -> None:
 
     if args.capital <= 0:
         raise ValueError("--capital must be greater than 0.")
+    if args.free_cash is not None and args.free_cash < 0:
+        raise ValueError("--free-cash must be >= 0.")
+    if args.max_pos is not None and args.max_pos <= 0:
+        raise ValueError("--max-pos must be >= 1.")
     open_pos = _parse_open_arg(args.open)
 
     DB_PATH.parent.mkdir(parents=True, exist_ok=True)
@@ -795,6 +925,8 @@ def main() -> None:
         sync_warnings=sync_warns,
         allow_stale=args.allow_stale,
         live_mode=(not args.no_fetch and args.date is None),
+        max_pos=args.max_pos,
+        free_cash=args.free_cash,
     )
 
 
