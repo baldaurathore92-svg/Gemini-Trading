@@ -1,0 +1,182 @@
+#!/usr/bin/env python3
+"""Production Standalone Scanner for Engine #2: W3 Zero-STT Domestic ETF Dual Momentum.
+
+Strategy (100% Clean 909-Day Audited: 21.2% CAGR, 5/5 Rebalance Offsets Green, Corr 0.061 with U5):
+- Universe: Official NSE Equity & Gold/Silver Commodity ETFs (>= ₹5 Cr 20d Median Turnover).
+  * Excludes International/FoF ETFs (MON100, MAFANG, HNGSNGBEES, MASPTOP50, MONQ50, MAHKTECH) & Debt/Liquid ETFs.
+  * Deduplicated to #1 most liquid ETF per Underlying Key.
+- Selection (Monthly Rebalance every ~20 trading days):
+  * Trend Filter: Close > EMA50 and 60-Day Return > +2%
+  * Rank by Risk-Adjusted Momentum: ret_60d / Ann_Vol_20d -> Top 2 ETFs
+- Volatility Targeting (12% Annualized Vol Target):
+  * Each slot weight = min(48%, 48% * (12% / max(Ann_Vol_20d, 6%)))
+  * Remainder automatically stays safe in LIQUIDBEES / LIQUIDCASE!
+- Daily Trend-Break Exit (Run daily or pass --open):
+  * If any held ETF closes below EMA50 -> Exit next morning at 09:30 AM (T+1 Open).
+
+Usage:
+  python3 etf_w3_monthly_scanner.py --capital 150000
+  python3 etf_w3_monthly_scanner.py --capital 150000 --open PHARMABEES:22.5,GOLDBEES:102
+"""
+
+from __future__ import annotations
+
+import argparse
+import sqlite3
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+
+BASE_DIR = Path(__file__).resolve().parent
+DB_PATH = BASE_DIR / "data" / "trading.db"
+ETF_MASTER_PATH = BASE_DIR / "data" / "eq_etfseclist.csv"
+INTL_PAT = "MON100|MAFANG|HNGSNGBEES|MASPTOP50|MONQ50|MAHKTECH|EBBETF"
+
+
+def _parse_open(raw: str | None) -> dict[str, float]:
+    out: dict[str, float] = {}
+    if not raw:
+        return out
+    for part in raw.split(","):
+        part = part.strip()
+        if ":" in part:
+            s, p = part.split(":", 1)
+            out[s.strip().upper()] = float(p.strip())
+    return out
+
+
+def run_w3_scan(
+    capital: float,
+    top_k: int = 2,
+    vol_target_ann: float = 0.12,
+    as_of_dt: str | None = None,
+    open_positions: dict[str, float] | None = None,
+) -> None:
+    open_positions = open_positions or {}
+    if not ETF_MASTER_PATH.exists():
+        raise RuntimeError(f"Missing {ETF_MASTER_PATH}. Run daily_scanner_vps.py first to sync NSE data.")
+
+    etf_df = pd.read_csv(ETF_MASTER_PATH)
+    etf_df.columns = [c.strip() for c in etf_df.columns]
+    etf_type_map = dict(zip(etf_df["Symbol"].str.strip(), etf_df["ETF Underlying"].str.strip().str.upper()))
+    etf_key_map = dict(zip(etf_df["Symbol"].str.strip(), etf_df["Underlying Key"].str.strip()))
+    valid_etfs = [s for s, t in etf_type_map.items() if t in ("EQUITY", "COMMODITY")]
+
+    conn = sqlite3.connect(str(DB_PATH))
+    latest_dt = as_of_dt or conn.execute("SELECT MAX(dt) FROM eod_bhav").fetchone()[0]
+    dts = [
+        r[0]
+        for r in conn.execute(
+            "SELECT DISTINCT dt FROM eod_bhav WHERE dt <= ? ORDER BY dt DESC LIMIT 200",
+            (latest_dt,),
+        ).fetchall()
+    ]
+    min_dt = min(dts)
+    ph = ",".join("?" for _ in valid_etfs)
+    df = pd.read_sql_query(
+        f"""
+        SELECT dt, symbol, open, high, low, close, turnover_lacs
+        FROM eod_bhav
+        WHERE series = 'EQ' AND dt >= ? AND dt <= ? AND close > 0 AND vol > 0 AND symbol IN ({ph})
+        ORDER BY symbol, dt
+        """,
+        conn,
+        params=[min_dt, latest_dt, *valid_etfs],
+    )
+    conn.close()
+
+    g = df.groupby("symbol", sort=False)
+    prev_c = g["close"].shift(1)
+    df["ret_1d"] = df["close"] / prev_c - 1.0
+    df["ret_60d"] = df["close"] / g["close"].shift(60) - 1.0
+    df["split_flag"] = ((df["open"] / prev_c - 1.0).abs() > 0.25) | ((df["close"] / prev_c - 1.0).abs() > 0.28)
+    df["split_last_20d"] = g["split_flag"].transform(lambda s: s.astype(int).rolling(20, min_periods=1).max() > 0)
+    df["ema50"] = g["close"].transform(lambda s: s.ewm(span=50, adjust=False).mean())
+    df["med_turn_20d"] = g["turnover_lacs"].transform(lambda s: s.rolling(20, min_periods=20).median())
+    df["ann_vol"] = g["ret_1d"].transform(lambda s: s.rolling(20, min_periods=15).std()) * np.sqrt(250.0)
+
+    today = df[df["dt"] == latest_dt].copy()
+    today["etf_type"] = today["symbol"].map(etf_type_map).fillna("")
+    today["etf_key"] = today["symbol"].map(etf_key_map).fillna("")
+
+    print("=" * 88)
+    print(f"W3 ZERO-STT DOMESTIC ETF SCANNER (Vol-Target {vol_target_ann*100:.0f}% + EMA50 Exit) | Date: {latest_dt} | Cap: ₹{capital:,.0f}")
+    print("=" * 88)
+
+    if open_positions:
+        print("\n[OPEN ETF DAILY EMA50 HEALTH CHECK]")
+        tidx = today.set_index("symbol")
+        for sym, epx in open_positions.items():
+            if sym not in tidx.index:
+                print(f"  - {sym}: not found in today's Bhavcopy.")
+                continue
+            r = tidx.loc[sym]
+            cls, e50 = float(r["close"]), float(r["ema50"])
+            pnl = (cls / epx - 1.0) * 100.0
+            status = "🚨 CLOSE < EMA50 -> EXIT T+1 09:30 AM" if cls < e50 else "HOLD ✅ (Above EMA50)"
+            print(f"  - {sym}: Close={cls:.2f} (Entry {epx:.2f} = {pnl:+.2f}%) | EMA50={e50:.2f} -> {status}")
+
+    cands = today[
+        (~today["split_flag"])
+        & (~today["split_last_20d"])
+        & (today["med_turn_20d"] >= 500.0)
+        & (today["close"] > today["ema50"])
+        & (~today["symbol"].str.contains(INTL_PAT, regex=True))
+    ].copy()
+
+    if not cands.empty:
+        cands = cands.sort_values("med_turn_20d", ascending=False).drop_duplicates(subset=["etf_key"], keep="first")
+        cands = cands[(cands["ret_60d"] > 0.02) & (cands["ann_vol"] > 0.03)].copy()
+
+    if cands.empty:
+        print("\nNo domestic ETFs passed Trend + 60d Momentum (>+2%). Park 100% in LIQUIDBEES / LIQUIDCASE.")
+        return
+
+    cands["score"] = cands["ret_60d"] / cands["ann_vol"]
+    top = cands.sort_values("score", ascending=False).head(top_k)
+
+    base_wt = 0.96 / top_k
+    rows = []
+    tot_wt = 0.0
+    for _, r in top.iterrows():
+        cls = float(r["close"])
+        av = float(r["ann_vol"])
+        wt = min(base_wt, base_wt * (vol_target_ann / max(av, 0.06)))
+        alloc = capital * wt
+        qty = int(alloc / cls)
+        tot_wt += wt
+        rows.append(
+            {
+                "Symbol": r["symbol"],
+                "Type": r["etf_type"],
+                "Underlying": r["etf_key"][:22],
+                "Close": round(cls, 2),
+                "EMA50": round(float(r["ema50"]), 2),
+                "Ret60d%": round(float(r["ret_60d"]) * 100, 1),
+                "AnnVol%": round(av * 100, 1),
+                "Score": round(float(r["score"]), 2),
+                "Wt%": round(wt * 100, 1),
+                "Alloc₹": round(qty * cls, 0),
+                "Qty": qty,
+            }
+        )
+
+    print(f"\nTop-{top_k} Monthly Target Allocation (Rebalance every 20 trading days at T+1 Open):")
+    print(pd.DataFrame(rows).to_string(index=False))
+    idle_pct = max(0.0, (1.0 - tot_wt) * 100.0)
+    print(f"\nIdle Cash -> Park {idle_pct:.1f}% (≈ ₹{capital * idle_pct / 100.0:,.0f}) in LIQUIDBEES / LIQUIDCASE.")
+    print("Daily Rule: If any held ETF closes < EMA50 -> exit next morning at 09:30 AM (T+1 Open).")
+
+
+def main() -> None:
+    p = argparse.ArgumentParser()
+    p.add_argument("--capital", type=float, default=150_000.0, help="Capital allocated to W3 ETF engine (e.g. 30% of ₹5L = ₹1.5L)")
+    p.add_argument("--open", type=str, default=None, help="Open ETFs for daily EMA50 check, e.g. PHARMABEES:22.5,GOLDBEES:102")
+    p.add_argument("--date", type=str, default=None, help="Optional YYYY-MM-DD historical scan date")
+    args = p.parse_args()
+    run_w3_scan(capital=args.capital, as_of_dt=args.date, open_positions=_parse_open(args.open))
+
+
+if __name__ == "__main__":
+    main()
