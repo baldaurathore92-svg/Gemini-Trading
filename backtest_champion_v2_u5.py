@@ -91,11 +91,12 @@ def audit_database(conn: sqlite3.Connection) -> None:
 
 
 def load_clean_4yr_dataset(conn: sqlite3.Connection):
+    # Load EQ + BE continuously so stocks shifting between BE and EQ never suffer rolling-indicator gaps!
     df = pd.read_sql_query(
         """
-        SELECT dt, symbol, open, high, low, close, vwap, vol, turnover_lacs, trades, deliv_pct
+        SELECT dt, symbol, series, open, high, low, close, vwap, vol, turnover_lacs, trades, deliv_pct
         FROM eod_bhav
-        WHERE series = 'EQ' AND close > 0 AND vol > 0 AND trades > 0
+        WHERE series IN ('EQ', 'BE') AND close > 0 AND vol > 0 AND trades > 0
         ORDER BY symbol, dt
         """,
         conn,
@@ -104,6 +105,12 @@ def load_clean_4yr_dataset(conn: sqlite3.Connection):
     for d, s in conn.execute("SELECT dt, symbol FROM fo_fut WHERE inst_type = 'STF'").fetchall():
         fo_by_dt.setdefault(d, set()).add(s)
     fo_dts = sorted(fo_by_dt.keys())
+
+    has_ca_tbl = conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='corp_actions'").fetchone()
+    major_ca_set = (
+        {(r[0], r[1]) for r in conn.execute("SELECT ex_dt, symbol FROM corp_actions WHERE is_major = 1").fetchall()}
+        if has_ca_tbl else set()
+    )
 
     def get_fo_set(dt: str) -> set[str]:
         idx = bisect.bisect_right(fo_dts, dt) - 1
@@ -114,7 +121,7 @@ def load_clean_4yr_dataset(conn: sqlite3.Connection):
     etf_type_map = dict(zip(etf_df["Symbol"].str.strip(), etf_df["ETF Underlying"].str.strip().str.upper()))
     etf_key_map = dict(zip(etf_df["Symbol"].str.strip(), etf_df["Underlying Key"].str.strip()))
 
-    df["deliv_pct"] = df["deliv_pct"].fillna(0.0)
+    df["deliv_pct"] = np.where((df["series"] == "BE") & (df["deliv_pct"].isna() | (df["deliv_pct"] <= 0)), 100.0, df["deliv_pct"].fillna(0.0))
     df["deliv_val_lacs"] = df["turnover_lacs"] * (df["deliv_pct"] / 100.0)
     df["avg_trdsz"] = df["vol"] / df["trades"]
 
@@ -123,7 +130,12 @@ def load_clean_4yr_dataset(conn: sqlite3.Connection):
     df["ret_1d"] = df["close"] / prev_c - 1.0
     df["ret_5d"] = df["close"] / g["close"].shift(5) - 1.0
     df["ret_60d"] = df["close"] / g["close"].shift(60) - 1.0
-    df["split_flag"] = ((df["open"] / prev_c - 1.0).abs() > 0.25) | ((df["close"] / prev_c - 1.0).abs() > 0.28)
+    df["ca_flag"] = [(d, s) in major_ca_set for d, s in zip(df["dt"], df["symbol"])]
+    df["split_flag"] = (
+        df["ca_flag"]
+        | ((df["open"] / prev_c - 1.0).abs() > 0.25)
+        | ((df["close"] / prev_c - 1.0).abs() > 0.28)
+    )
     df["split_last_20d"] = g["split_flag"].transform(lambda s: s.astype(int).rolling(20, min_periods=1).max() > 0)
 
     tr = np.maximum(df["high"] - df["low"], np.maximum((df["high"] - prev_c).abs(), (df["low"] - prev_c).abs()))
@@ -138,8 +150,8 @@ def load_clean_4yr_dataset(conn: sqlite3.Connection):
     df["high_120d"] = g["high"].transform(lambda s: s.rolling(120, min_periods=40).max())
     df["dist_hi120"] = df["close"] / df["high_120d"] - 1.0
     df["dist_ema20"] = df["close"] / df["ema20"] - 1.0
-    df["deliv_ratio"] = df["deliv_val_lacs"] / df["avg_deliv_20d"]
-    df["trdsz_ratio"] = df["avg_trdsz"] / df["avg_trdsz_20d"]
+    df["deliv_ratio"] = df["deliv_val_lacs"] / df["avg_deliv_20d"].replace(0, np.nan)
+    df["trdsz_ratio"] = df["avg_trdsz"] / df["avg_trdsz_20d"].replace(0, np.nan)
     df["ann_vol"] = g["ret_1d"].transform(lambda s: s.rolling(20, min_periods=15).std()) * np.sqrt(250.0)
     rng = (df["high"] - df["low"]).replace(0, np.nan)
     df["close_pos"] = (df["close"] - df["low"]) / rng
@@ -156,11 +168,13 @@ def load_clean_4yr_dataset(conn: sqlite3.Connection):
         np.where(df["etf_type"] == "EQUITY", "EQ_ETF", np.where(df["etf_type"] == "DEBT", "DEBT_ETF", "STOCK")),
     )
 
-    liq = df[(df["med_turn_20d"] >= 2000.0) & (~df["split_flag"])]
+    # Strictly EQ-only for market breadth & buyable universe
+    eq_only = df[df["series"] == "EQ"]
+    liq = eq_only[(eq_only["med_turn_20d"] >= 2000.0) & (~eq_only["split_flag"])]
     reg = liq.groupby("dt").agg(breadth20=("above_ema20", "mean"), breadth50=("above_ema50", "mean"))
     dates = sorted(reg.index.unique())[55:]  # warmup -> 909 clean trading days
 
-    sub = df[df["dt"].isin(dates)]
+    sub = eq_only[eq_only["dt"].isin(dates)]
     by_dt = {dt: grp.set_index("symbol") for dt, grp in sub.groupby("dt")}
     ret_piv = sub.pivot(index="dt", columns="symbol", values="close").pct_change(fill_method=None)
     return dates, by_dt, reg, get_fo_set, ret_piv

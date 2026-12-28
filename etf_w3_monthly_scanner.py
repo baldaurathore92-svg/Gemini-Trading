@@ -22,7 +22,10 @@ Usage:
 from __future__ import annotations
 
 import argparse
+from datetime import date, datetime, timedelta, timezone
 import sqlite3
+import sys
+import time
 from pathlib import Path
 
 import numpy as np
@@ -31,7 +34,20 @@ import pandas as pd
 BASE_DIR = Path(__file__).resolve().parent
 DB_PATH = BASE_DIR / "data" / "trading.db"
 ETF_MASTER_PATH = BASE_DIR / "data" / "eq_etfseclist.csv"
+IST = timezone(timedelta(hours=5, minutes=30))
 INTL_PAT = "MON100|MAFANG|HNGSNGBEES|MASPTOP50|MONQ50|MAHKTECH|EBBETF"
+
+
+def _expected_nse_date(now_ist: datetime | None = None) -> date:
+    now = now_ist or datetime.now(IST)
+    d = now.date()
+    if d.weekday() == 5:
+        return d - timedelta(days=1)
+    if d.weekday() == 6:
+        return d - timedelta(days=2)
+    if now.hour < 16:
+        d = d - timedelta(days=3 if d.weekday() == 0 else 1)
+    return d
 
 
 def _parse_open(raw: str | None) -> dict[str, float]:
@@ -40,9 +56,18 @@ def _parse_open(raw: str | None) -> dict[str, float]:
         return out
     for part in raw.split(","):
         part = part.strip()
-        if ":" in part:
-            s, p = part.split(":", 1)
-            out[s.strip().upper()] = float(p.strip())
+        if not part:
+            continue
+        if ":" not in part:
+            raise ValueError(f"Invalid --open item '{part}'. Use SYMBOL:PRICE format, e.g. PHARMABEES:32.5")
+        s, p_str = part.split(":", 1)
+        try:
+            px = float(p_str.strip())
+        except ValueError as exc:
+            raise ValueError(f"Invalid price in --open item '{part}'.") from exc
+        if px <= 0:
+            raise ValueError(f"Price must be > 0 in --open item '{part}'.")
+        out[s.strip().upper()] = px
     return out
 
 
@@ -52,11 +77,17 @@ def run_w3_scan(
     vol_target_ann: float = 0.12,
     as_of_dt: str | None = None,
     open_positions: dict[str, float] | None = None,
+    allow_stale: bool = False,
 ) -> None:
+    if capital <= 0:
+        raise ValueError("--capital must be greater than 0.")
     open_positions = open_positions or {}
+    if not DB_PATH.exists():
+        raise RuntimeError(f"Missing {DB_PATH}. Run daily_scanner_vps.py first to sync NSE data.")
     if not ETF_MASTER_PATH.exists():
         raise RuntimeError(f"Missing {ETF_MASTER_PATH}. Run daily_scanner_vps.py first to sync NSE data.")
 
+    etf_age_d = (time.time() - ETF_MASTER_PATH.stat().st_mtime) / 86400.0
     etf_df = pd.read_csv(ETF_MASTER_PATH)
     etf_df.columns = [c.strip() for c in etf_df.columns]
     etf_type_map = dict(zip(etf_df["Symbol"].str.strip(), etf_df["ETF Underlying"].str.strip().str.upper()))
@@ -65,6 +96,20 @@ def run_w3_scan(
 
     conn = sqlite3.connect(str(DB_PATH))
     latest_dt = as_of_dt or conn.execute("SELECT MAX(dt) FROM eod_bhav").fetchone()[0]
+    if not latest_dt:
+        conn.close()
+        raise RuntimeError("eod_bhav table is empty — run daily_scanner_vps.py first.")
+    if as_of_dt is None and not allow_stale:
+        expected_iso = _expected_nse_date().strftime("%Y-%m-%d")
+        if latest_dt < expected_iso:
+            conn.close()
+            print(
+                f"🛑 STALE DATA GUARD BLOCKED W3 SCAN: DB latest is {latest_dt}, expected {expected_iso}. "
+                "Run daily_scanner_vps.py first to sync today's NSE Bhavcopy, or pass --allow-stale.",
+                file=sys.stderr,
+            )
+            raise SystemExit(2)
+
     dts = [
         r[0]
         for r in conn.execute(
@@ -72,17 +117,25 @@ def run_w3_scan(
             (latest_dt,),
         ).fetchall()
     ]
+    if not dts:
+        conn.close()
+        raise RuntimeError(f"No NSE Bhavcopy data found on or before {latest_dt}.")
     min_dt = min(dts)
     ph = ",".join("?" for _ in valid_etfs)
     df = pd.read_sql_query(
         f"""
-        SELECT dt, symbol, open, high, low, close, turnover_lacs
+        SELECT dt, symbol, series, open, high, low, close, turnover_lacs
         FROM eod_bhav
-        WHERE series = 'EQ' AND dt >= ? AND dt <= ? AND close > 0 AND vol > 0 AND symbol IN ({ph})
+        WHERE series IN ('EQ', 'BE') AND dt >= ? AND dt <= ? AND close > 0 AND vol > 0 AND symbol IN ({ph})
         ORDER BY symbol, dt
         """,
         conn,
         params=[min_dt, latest_dt, *valid_etfs],
+    )
+    has_ca_tbl = conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='corp_actions'").fetchone()
+    major_ca_set = (
+        {(r[0], r[1]) for r in conn.execute("SELECT ex_dt, symbol FROM corp_actions WHERE is_major = 1 AND ex_dt >= ? AND ex_dt <= ?", (min_dt, latest_dt)).fetchall()}
+        if has_ca_tbl else set()
     )
     conn.close()
 
@@ -90,18 +143,25 @@ def run_w3_scan(
     prev_c = g["close"].shift(1)
     df["ret_1d"] = df["close"] / prev_c - 1.0
     df["ret_60d"] = df["close"] / g["close"].shift(60) - 1.0
-    df["split_flag"] = ((df["open"] / prev_c - 1.0).abs() > 0.25) | ((df["close"] / prev_c - 1.0).abs() > 0.28)
+    df["ca_flag"] = [(d, s) in major_ca_set for d, s in zip(df["dt"], df["symbol"])]
+    df["split_flag"] = (
+        df["ca_flag"]
+        | ((df["open"] / prev_c - 1.0).abs() > 0.25)
+        | ((df["close"] / prev_c - 1.0).abs() > 0.28)
+    )
     df["split_last_20d"] = g["split_flag"].transform(lambda s: s.astype(int).rolling(20, min_periods=1).max() > 0)
     df["ema50"] = g["close"].transform(lambda s: s.ewm(span=50, adjust=False).mean())
     df["med_turn_20d"] = g["turnover_lacs"].transform(lambda s: s.rolling(20, min_periods=20).median())
     df["ann_vol"] = g["ret_1d"].transform(lambda s: s.rolling(20, min_periods=15).std()) * np.sqrt(250.0)
 
-    today = df[df["dt"] == latest_dt].copy()
+    today = df[(df["dt"] == latest_dt) & (df["series"] == "EQ")].copy()
     today["etf_type"] = today["symbol"].map(etf_type_map).fillna("")
     today["etf_key"] = today["symbol"].map(etf_key_map).fillna("")
 
     print("=" * 88)
     print(f"W3 ZERO-STT DOMESTIC ETF SCANNER (Vol-Target {vol_target_ann*100:.0f}% + EMA50 Exit) | Date: {latest_dt} | Cap: ₹{capital:,.0f}")
+    if etf_age_d > 14.0:
+        print(f"⚠️ WARN: Official NSE ETF Master ({ETF_MASTER_PATH.name}) is {etf_age_d:.0f} days old — run daily_scanner_vps.py to refresh!")
     print("=" * 88)
 
     if open_positions:
@@ -174,8 +234,9 @@ def main() -> None:
     p.add_argument("--capital", type=float, default=150_000.0, help="Capital allocated to W3 ETF engine (e.g. 30% of ₹5L = ₹1.5L)")
     p.add_argument("--open", type=str, default=None, help="Open ETFs for daily EMA50 check, e.g. PHARMABEES:22.5,GOLDBEES:102")
     p.add_argument("--date", type=str, default=None, help="Optional YYYY-MM-DD historical scan date")
+    p.add_argument("--allow-stale", action="store_true", help="Override Stale Data safety block")
     args = p.parse_args()
-    run_w3_scan(capital=args.capital, as_of_dt=args.date, open_positions=_parse_open(args.open))
+    run_w3_scan(capital=args.capital, as_of_dt=args.date, open_positions=_parse_open(args.open), allow_stale=args.allow_stale)
 
 
 if __name__ == "__main__":
