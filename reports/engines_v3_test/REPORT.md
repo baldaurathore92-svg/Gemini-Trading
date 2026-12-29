@@ -1,5 +1,8 @@
 # Engine #1 (Champion v3) और Engine #2 (W3 ETF) का टेस्ट
 
+> **नोट:** इस report के नंबर NSE symbol renames के बिना हैं। Renames के साथ सही नंबर `SYMBOL_RENAMES.md` में हैं:
+> 2021–2026 पर v3 के 66 trades, PF 4.39, pure CAGR 11.86%; 70/30 मिश्रण 17.32% CAGR, drawdown −3.19%।
+
 सारा data Data-Recorder API से है: 2020-03-02 से 2026-12-28 तक की cash bhavcopy, हर दिन की F&O list और corporate
 actions। Backtest: `backtest_champion_v3.py`। Scanners: `daily_scanner_vps.py` (Engine #1) और
 `etf_w3_monthly_scanner.py` (Engine #2)।

@@ -20,9 +20,13 @@ from pathlib import Path
 
 import pandas as pd
 
+sys.path.insert(0, str(Path(sys.argv[1]).resolve().parent))
+import nse_symbols  # noqa: E402  (the scanner folder's copy)
+
 SCANS, SIGNALS, DB, START, END, OUT = sys.argv[1:7]
 signals = json.loads(Path(SIGNALS).read_text())["v3"]
 conn = sqlite3.connect(f"file:{DB}?mode=ro", uri=True)
+RENAMES = nse_symbols.load(conn)
 days = [r[0] for r in conn.execute(
     "SELECT DISTINCT dt FROM eod_bhav WHERE dt BETWEEN ? AND ? ORDER BY dt", (START, END))]
 
@@ -36,7 +40,7 @@ def scanner(day):
             for row in lines[i + 1:]:
                 if not row.strip() or row.startswith("Remaining"):
                     break
-                picks.append(row.split()[0])
+                picks.append(nse_symbols.canonical_one(row.split()[0], day, RENAMES))  # NSE name -> newest name
     return gate, picks
 
 
@@ -48,10 +52,13 @@ def second_choice(day, ranked):
         "SELECT DISTINCT dt FROM eod_bhav WHERE dt <= ? ORDER BY dt DESC LIMIT 31", (day,))][::-1]
     ph = ",".join("?" * len(ranked))
     px = pd.read_sql_query(
-        f"SELECT dt, symbol, close FROM eod_bhav WHERE dt >= ? AND dt <= ? AND symbol IN ({ph}) "
+        "SELECT dt, symbol, close FROM eod_bhav WHERE dt >= ? AND dt <= ? "
         "AND series IN ('EQ','BE') AND close > 0 AND vol > 0 AND trades > 0",
-        conn, params=[window[0], day, *ranked],
-    ).pivot(index="dt", columns="symbol", values="close").pct_change(fill_method=None)
+        conn, params=[window[0], day],
+    )
+    px["symbol"] = nse_symbols.canonical(px["symbol"], px["dt"], RENAMES)
+    px = px[px["symbol"].isin(ranked)].drop_duplicates(["dt", "symbol"], keep="last")
+    px = px.pivot(index="dt", columns="symbol", values="close").pct_change(fill_method=None)
     for sym in ranked[1:]:
         c = px[sym].corr(px[ranked[0]]) if sym in px and ranked[0] in px else float("nan")
         if not (pd.notna(c) and c > 0.55):

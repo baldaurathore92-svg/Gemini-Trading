@@ -42,8 +42,10 @@ import numpy as np
 import pandas as pd
 import requests
 
+import nse_symbols
+
 BASE_DIR = Path(__file__).resolve().parent
-DB_PATH = BASE_DIR / "data" / "trading.db"
+DB_PATH = Path(os.environ.get("TRADING_DB_PATH") or BASE_DIR / "data" / "trading.db")
 ETF_MASTER_PATH = BASE_DIR / "data" / "eq_etfseclist.csv"
 IST = timezone(timedelta(hours=5, minutes=30))
 ETF_REFRESH_MAX_AGE_DAYS = 7
@@ -219,6 +221,9 @@ def sync_from_api(conn: sqlite3.Connection) -> tuple[list[str], str | None]:
         conn.executemany("INSERT INTO fo_fut VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)", futures)
         conn.execute("DELETE FROM corp_actions WHERE ex_dt >= ?", (window["start"],))
         conn.executemany("INSERT OR REPLACE INTO corp_actions VALUES (?,?,?,?,?)", actions)
+    warnings_out += nse_symbols.refresh(conn)
+    with conn:  # NSE lists old actions under the newest name; keep a copy under the name of the ex-date too
+        conn.executemany("INSERT OR IGNORE INTO corp_actions VALUES (?,?,?,?,?)", nse_symbols.orphan_corporate_actions(conn))
     print(
         f"[SYNC] Data-Recorder API {window['start']}..{ready_for}: {len(cash):,} cash rows, "
         f"{len(futures):,} futures, {len(actions):,} corporate actions"
@@ -285,6 +290,11 @@ def run_daily_scan(
 
     conn = sqlite3.connect(str(DB_PATH))
     ensure_tables(conn)
+    # One name per security: rows, F&O list, corporate actions and ETF master all use the newest NSE name, so a
+    # rename never breaks indicators, a held position or a corporate-action match (see nse_symbols.py).
+    renames = nse_symbols.load(conn)
+    if not renames:
+        sync_warnings.append("NSE symbol-change list missing: renamed securities have split histories (run without --no-fetch)")
     # Load the last LOOKBACK_SESSIONS trading days for exact EMA50 convergence, ATR14, 120d High, 30d correlation
     latest_dt = as_of_dt or conn.execute("SELECT MAX(dt) FROM eod_bhav").fetchone()[0]
     if not latest_dt:
@@ -341,6 +351,9 @@ def run_daily_scan(
         conn,
         params=(min_dt, latest_dt),
     )
+    df["nse_symbol"] = df["symbol"]  # the name on that day, as NSE trades it
+    df["symbol"] = nse_symbols.canonical(df["symbol"], df["dt"], renames)
+    df = df.sort_values(["symbol", "dt"], kind="stable").drop_duplicates(["symbol", "dt"], keep="last").reset_index(drop=True)
 
     # Load Official NSE Major Corporate Actions (Bonus, Split, Special Dividend, Rights, Demerger)
     up_end = (date.fromisoformat(latest_dt) + timedelta(days=7)).strftime("%Y-%m-%d")
@@ -351,6 +364,7 @@ def run_daily_scan(
     major_ca_map: dict[tuple[str, str], str] = {}
     upcoming_ca_map: dict[str, list[tuple[str, str]]] = {}
     for ex_dt, csym, csubj in ca_rows:
+        csym = nse_symbols.canonical_one(csym, ex_dt, renames)
         if ex_dt <= latest_dt:
             major_ca_map[(ex_dt, csym)] = csubj
         else:
@@ -377,7 +391,7 @@ def run_daily_scan(
             raise SystemExit(2)
         sync_warnings.append(f"F&O Exclusion List lag: using {fo_dt} for Cash {latest_dt} ({fo_lag_days}d behind)")
     fo_syms = {
-        r[0]
+        nse_symbols.canonical_one(r[0], fo_dt, renames)
         for r in conn.execute(
             "SELECT DISTINCT symbol FROM fo_fut WHERE dt = ? AND inst_type = 'STF'",
             (fo_dt,),
@@ -390,8 +404,10 @@ def run_daily_scan(
         raise RuntimeError(f"Missing official NSE ETF master file: {ETF_MASTER_PATH}. Run without --no-fetch to download it.")
     etf_df = pd.read_csv(ETF_MASTER_PATH)
     etf_df.columns = [c.strip() for c in etf_df.columns]
-    etf_type_map = dict(zip(etf_df["Symbol"].str.strip(), etf_df["ETF Underlying"].str.strip().str.upper()))
-    etf_key_map = dict(zip(etf_df["Symbol"].str.strip(), etf_df["Underlying Key"].str.strip()))
+    etf_syms = nse_symbols.master_symbols(etf_df["Symbol"], ETF_MASTER_PATH, renames)
+    etf_type_map = dict(zip(etf_syms, etf_df["ETF Underlying"].str.strip().str.upper()))
+    etf_key_map = dict(zip(etf_syms, etf_df["Underlying Key"].str.strip()))
+    open_positions_map = {nse_symbols.canonical_one(k, latest_dt, renames): v for k, v in open_positions_map.items()}
 
     # In NSE BE (Trade-to-Trade) series, 100% of traded volume is mandatory delivery (Bhavcopy leaves DELIV_PER as '-').
     df["deliv_pct"] = np.where((df["series"] == "BE") & (df["deliv_pct"].isna() | (df["deliv_pct"] <= 0)), 100.0, df["deliv_pct"].fillna(0.0))
@@ -704,7 +720,7 @@ def run_daily_scan(
             note += f" | ⚠️ CA {nxt_dt} ({nxt_sub[:18]})"
         out_rows.append(
             {
-                "Symbol": sym,
+                "Symbol": str(r["nse_symbol"]),  # today's NSE name, the one to order
                 "Type": r["type"],
                 "Close": round(cls, 2),
                 "ATR%": round(float(r["atr_pct"]) * 100, 2),

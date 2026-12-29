@@ -26,8 +26,10 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
+import nse_symbols
+
 BASE_DIR = Path(__file__).resolve().parent
-DB_PATH = BASE_DIR / "data" / "trading.db"
+DB_PATH = Path(__import__("os").environ.get("TRADING_DB_PATH") or BASE_DIR / "data" / "trading.db")
 ETF_MASTER_PATH = BASE_DIR / "data" / "eq_etfseclist.csv"
 TRADES_OUT_PATH = BASE_DIR / "data" / "champion_v3_trades.csv"
 AMIHUD_MAX = 1.0  # Champion v3 layer 5, same as daily_scanner_vps.AMIHUD_MAX
@@ -99,7 +101,8 @@ def audit_database(conn: sqlite3.Connection) -> None:
         print(f"  {lbl:22s}: ₹{c:6.2f} ({c/100_000*100:.3f}%)")
 
 
-def load_clean_4yr_dataset(conn: sqlite3.Connection, start: str | None = None, end: str | None = None):
+def load_clean_4yr_dataset(conn: sqlite3.Connection, start: str | None = None, end: str | None = None,
+                           use_renames: bool = True):
     # Load EQ + BE continuously so stocks shifting between BE and EQ never suffer rolling-indicator gaps!
     df = pd.read_sql_query(
         """
@@ -110,14 +113,18 @@ def load_clean_4yr_dataset(conn: sqlite3.Connection, start: str | None = None, e
         """,
         conn,
     )
+    # One name per security (newest NSE name), exactly as daily_scanner_vps.py; see nse_symbols.py.
+    renames = nse_symbols.load(conn) if use_renames else {}
+    df["symbol"] = nse_symbols.canonical(df["symbol"], df["dt"], renames)
+    df = df.sort_values(["symbol", "dt"], kind="stable").drop_duplicates(["symbol", "dt"], keep="last").reset_index(drop=True)
     fo_by_dt: dict[str, set[str]] = {}
     for d, s in conn.execute("SELECT dt, symbol FROM fo_fut WHERE inst_type = 'STF'").fetchall():
-        fo_by_dt.setdefault(d, set()).add(s)
+        fo_by_dt.setdefault(d, set()).add(nse_symbols.canonical_one(s, d, renames))
     fo_dts = sorted(fo_by_dt.keys())
 
     has_ca_tbl = conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='corp_actions'").fetchone()
     major_ca_set = (
-        {(r[0], r[1]) for r in conn.execute("SELECT ex_dt, symbol FROM corp_actions WHERE is_major = 1").fetchall()}
+        {(r[0], nse_symbols.canonical_one(r[1], r[0], renames)) for r in conn.execute("SELECT ex_dt, symbol FROM corp_actions WHERE is_major = 1").fetchall()}
         if has_ca_tbl else set()
     )
 
@@ -127,8 +134,9 @@ def load_clean_4yr_dataset(conn: sqlite3.Connection, start: str | None = None, e
 
     etf_df = pd.read_csv(ETF_MASTER_PATH)
     etf_df.columns = [c.strip() for c in etf_df.columns]
-    etf_type_map = dict(zip(etf_df["Symbol"].str.strip(), etf_df["ETF Underlying"].str.strip().str.upper()))
-    etf_key_map = dict(zip(etf_df["Symbol"].str.strip(), etf_df["Underlying Key"].str.strip()))
+    etf_syms = nse_symbols.master_symbols(etf_df["Symbol"], ETF_MASTER_PATH, renames)
+    etf_type_map = dict(zip(etf_syms, etf_df["ETF Underlying"].str.strip().str.upper()))
+    etf_key_map = dict(zip(etf_syms, etf_df["Underlying Key"].str.strip()))
 
     df["deliv_pct"] = np.where((df["series"] == "BE") & (df["deliv_pct"].isna() | (df["deliv_pct"] <= 0)), 100.0, df["deliv_pct"].fillna(0.0))
     df["deliv_val_lacs"] = df["turnover_lacs"] * (df["deliv_pct"] / 100.0)
@@ -555,11 +563,13 @@ def main() -> None:
     ap.add_argument("--start", default=None, help="first trading day YYYY-MM-DD (indicators use all earlier data)")
     ap.add_argument("--end", default=None, help="last trading day YYYY-MM-DD")
     ap.add_argument("--signals-out", default=None, help="write {date: ranked v3 candidates} (₹5L run) as JSON")
+    ap.add_argument("--no-renames", action="store_true", help="ignore symbol_renames (old behaviour, for comparison)")
     args = ap.parse_args()
 
     conn = sqlite3.connect(args.db)
     audit_database(conn)
-    dates, by_dt, reg, get_fo_set, ret_piv = load_clean_4yr_dataset(conn, args.start, args.end)
+    dates, by_dt, reg, get_fo_set, ret_piv = load_clean_4yr_dataset(conn, args.start, args.end, not args.no_renames)
+    print(f"  symbol_renames: {'off (--no-renames)' if args.no_renames else len(nse_symbols.load(conn))} NSE renames applied")
     cal_yrs = (pd.Timestamp(dates[-1]) - pd.Timestamp(dates[0])).days / 365.25
     print(f"\n  Backtest Window: {dates[0]} -> {dates[-1]} ({len(dates)} trading days = {cal_yrs:.3f} calendar years)")
     bt = dict(dates=dates, by_dt=by_dt, reg=reg, get_fo_set=get_fo_set, ret_piv=ret_piv)

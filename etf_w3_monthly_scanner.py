@@ -34,10 +34,10 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
-from daily_scanner_vps import LOOKBACK_SESSIONS, ensure_tables, sync_from_api
+import nse_symbols
+from daily_scanner_vps import DB_PATH, LOOKBACK_SESSIONS, ensure_tables, sync_from_api
 
 BASE_DIR = Path(__file__).resolve().parent
-DB_PATH = BASE_DIR / "data" / "trading.db"
 ETF_MASTER_PATH = BASE_DIR / "data" / "eq_etfseclist.csv"
 IST = timezone(timedelta(hours=5, minutes=30))
 INTL_PAT = "MON100|MAFANG|HNGSNGBEES|MASPTOP50|MONQ50|MAHKTECH|EBBETF"
@@ -97,11 +97,9 @@ def run_w3_scan(
     etf_age_d = (time.time() - ETF_MASTER_PATH.stat().st_mtime) / 86400.0
     etf_df = pd.read_csv(ETF_MASTER_PATH)
     etf_df.columns = [c.strip() for c in etf_df.columns]
-    etf_type_map = dict(zip(etf_df["Symbol"].str.strip(), etf_df["ETF Underlying"].str.strip().str.upper()))
-    etf_key_map = dict(zip(etf_df["Symbol"].str.strip(), etf_df["Underlying Key"].str.strip()))
-    valid_etfs = [s for s, t in etf_type_map.items() if t in ("EQUITY", "COMMODITY")]
 
     conn = sqlite3.connect(str(DB_PATH))
+    renames = nse_symbols.load(conn)
     latest_dt = as_of_dt or conn.execute("SELECT MAX(dt) FROM eod_bhav").fetchone()[0]
     if not latest_dt:
         conn.close()
@@ -130,7 +128,13 @@ def run_w3_scan(
         conn.close()
         raise RuntimeError(f"No NSE Bhavcopy data found on or before {latest_dt}.")
     min_dt = min(dts)
-    ph = ",".join("?" for _ in valid_etfs)
+    # ETF master names are today's; an ETF renamed since (NETFSILVER -> SILVERBEES) is found under every old name.
+    etf_syms = nse_symbols.master_symbols(etf_df["Symbol"], ETF_MASTER_PATH, renames)
+    etf_type_map = dict(zip(etf_syms, etf_df["ETF Underlying"].str.strip().str.upper()))
+    etf_key_map = dict(zip(etf_syms, etf_df["Underlying Key"].str.strip()))
+    valid_etfs = {s for s, t in etf_type_map.items() if t in ("EQUITY", "COMMODITY")}
+    query_syms = sorted(valid_etfs | {old for old in renames if nse_symbols.canonical_one(old, "0000", renames) in valid_etfs})
+    ph = ",".join("?" for _ in query_syms)
     df = pd.read_sql_query(
         f"""
         SELECT dt, symbol, series, open, high, low, close, turnover_lacs
@@ -139,11 +143,15 @@ def run_w3_scan(
         ORDER BY symbol, dt
         """,
         conn,
-        params=[min_dt, latest_dt, *valid_etfs],
+        params=[min_dt, latest_dt, *query_syms],
     )
+    df["nse_symbol"] = df["symbol"]
+    df["symbol"] = nse_symbols.canonical(df["symbol"], df["dt"], renames)
+    df = df[df["symbol"].isin(valid_etfs)]
+    df = df.sort_values(["symbol", "dt"], kind="stable").drop_duplicates(["symbol", "dt"], keep="last").reset_index(drop=True)
     has_ca_tbl = conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='corp_actions'").fetchone()
     major_ca_set = (
-        {(r[0], r[1]) for r in conn.execute("SELECT ex_dt, symbol FROM corp_actions WHERE is_major = 1 AND ex_dt >= ? AND ex_dt <= ?", (min_dt, latest_dt)).fetchall()}
+        {(r[0], nse_symbols.canonical_one(r[1], r[0], renames)) for r in conn.execute("SELECT ex_dt, symbol FROM corp_actions WHERE is_major = 1 AND ex_dt >= ? AND ex_dt <= ?", (min_dt, latest_dt)).fetchall()}
         if has_ca_tbl else set()
     )
     conn.close()
@@ -175,6 +183,7 @@ def run_w3_scan(
         print(f"⚠️ [SYNC] {w}")
     print("=" * 88)
 
+    open_positions = {nse_symbols.canonical_one(k, latest_dt, renames): v for k, v in open_positions.items()}
     if open_positions:
         print("\n[OPEN ETF DAILY EMA50 HEALTH CHECK]")
         tidx = today.set_index("symbol")
@@ -219,7 +228,7 @@ def run_w3_scan(
         tot_wt += wt
         rows.append(
             {
-                "Symbol": r["symbol"],
+                "Symbol": r["nse_symbol"],  # today's NSE name, the one to order
                 "Type": r["etf_type"],
                 "Underlying": r["etf_key"][:22],
                 "Close": round(cls, 2),
