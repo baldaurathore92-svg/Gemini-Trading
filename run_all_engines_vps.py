@@ -9,8 +9,8 @@ Engine #1 runs first and downloads today's NSE files (cash, F&O, holidays, corpo
 changes). If its stale-data or missing-day guard blocks (exit 2), nothing else runs. Engines #2 and #3 then use the
 same fresh database (--no-fetch). Each engine gets its share of the capital:
 
-  --mix growth    60% v3 + 40% E3            (backtest Apr 2021-Dec 2026, before tax: 23.6% CAGR, max DD -14.9%)
-  --mix trio      40% v3 + 20% W3 + 40% E3   (22.2% CAGR, max DD -15.9%)
+  --mix growth    60% v3 + 40% E3            (backtest Apr 2021-Dec 2026, before tax: 24.4% CAGR, max DD -14.6%)
+  --mix trio      40% v3 + 20% W3 + 40% E3   (22.9% CAGR, max DD -15.6%)
   --mix gemini    70% v3 + 30% W3            (16.1% CAGR, max DD -3.3%)
   --weights 0.5,0.1,0.4                      custom v3,W3,E3 weights (sum 1)
 

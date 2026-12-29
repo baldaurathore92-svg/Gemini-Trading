@@ -11,13 +11,13 @@
 | Engine #1 v3 + असली LiquidBees | 17.4% | −4.6% | नियम 2023-26 पर बने: आगे कम उम्मीद रखें |
 | Engine #2 W3 (5 offsets) | 11.8% – 15.7% | −8.4% से −14.4% | |
 | Shared-Pool v3 + W3 | 18.6% | −5.0% | |
-| Engine #3 Momentum Top-20 (2021-04 से) | 30.4% | **−37.4%** | 324 trades, Top-10 trades = 80% मुनाफ़ा; walk-forward 13.9% |
-| **MIX-GROWTH 60% v3 + 40% E3** | **23.6%** | **−14.9%** | हर साल मुनाफ़ा (2022: +3.7%) |
-| MIX-TRIO 40% v3 + 20% W3 + 40% E3 | 22.2% | −15.9% | |
-| MIX-BALANCED Risk-Parity | 18.0% | −6.8% | |
+| Engine #3 Momentum Top-20 (2021-04 से) | 32.0% | **−36.0%** (rebalance दिन बदलने पर −41.6% तक) | 329 trades, Top-10 trades = 69% मुनाफ़ा; re-tuning (walk-forward) सिर्फ़ 11.7% |
+| **MIX-GROWTH 60% v3 + 40% E3** | **24.4%** | **−14.6%** | हर साल मुनाफ़ा (2022: +3.6%) |
+| MIX-TRIO 40% v3 + 20% W3 + 40% E3 | 22.9% | −15.6% | |
+| MIX-BALANCED Risk-Parity | 18.1% | −6.7% | |
 | Nifty 50 (NIFTYBEES) | 11.2% | −16.1% | |
 
-| Engine #4 Mean Reversion RSI-2 (research, फेल) | 9.1% | −17.4% | charges से पहले 26%; ₹2.44 लाख charges में; हर mix को खराब करता है |
+| Engine #4 Mean Reversion RSI-2 (research, फेल) | 10.8% | −16.2% | charges से पहले 27.7%; ₹2.54 लाख charges में; हर mix को खराब करता है |
 
 रोज़ का एक command: `python3 run_all_engines_vps.py --capital 500000 --mix growth` (cron 19:15 IST)। Engine #4 इसमें नहीं है
 (`reports/engine4/REPORT.md`)।

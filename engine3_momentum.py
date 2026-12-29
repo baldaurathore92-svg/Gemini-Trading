@@ -6,7 +6,8 @@ Rules (fixed before testing; the backtest also shows a walk-forward and a parame
   liquid funds), 20-day median turnover >= ₹25 Cr, close >= ₹50, at least 13 months of history, and no
   unexplained overnight gap of more than 40% in the last 12 months (a split NSE did not list).
 - Signal (last trading day of each month): return from 12 months ago to 1 month ago (252 and 21 sessions), on
-  prices adjusted for bonus, split, consolidation and demerger. Rank high to low.
+  total-return prices (adjusted for bonus, split, consolidation, demerger and cash dividends). Rank high to low.
+  A listed split or bonus that the ex-date price did not follow is not applied; the stock is skipped for 12 months.
 - Portfolio: the Top-20, equal weight. A stock already held stays while it ranks in the Top-40 (buffer), so
   turnover and charges stay low. Trades at the next session's open.
 - Circuit: no buy when the stock opens locked at its upper circuit, no sell when locked at the lower circuit
@@ -44,7 +45,9 @@ MIN_ORDER = 2_000.0  # ₹; smaller orders are skipped
 GAP_LIMIT = 0.40  # an overnight move beyond ±40% without a corporate action is treated as bad data
 SESSIONS_PER_MONTH = 21
 
-_BONUS = re.compile(r"bonus\s*(\d+)\s*:\s*(\d+)", re.I)
+_BONUS = re.compile(r"bonus\s*(\d+)\s*:\s*(\d+)", re.I)  # "Bonus Ncrps 1:116" (preference shares) never matches
+_RUPEES = re.compile(r"(?:rs|re|inr)\.?\s*(\d+(?:\.\d+)?)", re.I)
+FACTOR_TOLERANCE = 0.25  # a share-count factor must match the ex-date open / previous close within 25%
 _FACE = re.compile(r"from\s*(?:rs|re)?\.?\s*([\d.]+)\s*/?-?.*?to\s*(?:rs|re)?\.?\s*([\d.]+)", re.I)
 
 
@@ -89,6 +92,14 @@ def price_factor(subject: str) -> float | None:
     return factor
 
 
+def dividend_amount(subject: str) -> float:
+    """Rupees per share paid in cash by one NSE subject (all dividends in it added), 0 when none."""
+    low = (subject or "").lower()
+    if "dividend" not in low:
+        return 0.0
+    return sum(float(x) for x in _RUPEES.findall(subject or ""))
+
+
 def load_renames(conn: sqlite3.Connection) -> dict[str, str]:
     if not conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='symbol_renames'").fetchone():
         return {}
@@ -129,16 +140,23 @@ def load_panel(conn: sqlite3.Connection, first_dt: str | None = None, last_dt: s
     df = (df.sort_values(["symbol", "dt", "series"], ascending=[True, True, False])
             .drop_duplicates(["symbol", "dt"], keep="first").reset_index(drop=True))
 
-    # Corporate actions on (canonical symbol, ex-date): one multiplier per day, demergers from the pre-open.
-    ca = conn.execute("SELECT ex_dt, symbol, subject FROM corp_actions WHERE is_major = 1").fetchall()
+    # Corporate actions on (canonical symbol, ex-date): share-count factors (bonus, split, consolidation),
+    # demergers from the ex-date's special pre-open price, and cash dividends as (P - D) / P (total-return prices).
+    ca = conn.execute("SELECT ex_dt, symbol, subject, is_major FROM corp_actions").fetchall()
     fixed: dict[tuple[str, str], float] = {}
     demerger: set[tuple[str, str]] = set()
+    dividend: dict[tuple[str, str], float] = {}
     seen: set[tuple[str, str, str]] = set()
-    for ex_dt, sym, subject in ca:
+    for ex_dt, sym, subject, major in ca:
         key = (ex_dt, renames.get(sym, sym))
         if (key[0], key[1], subject) in seen:  # the same action stored under the old and the new name
             continue
         seen.add((key[0], key[1], subject))
+        amt = dividend_amount(subject)
+        if amt > 0:
+            dividend[key] = dividend.get(key, 0.0) + amt
+        if not major:
+            continue
         f = price_factor(subject)
         if f is None:
             demerger.add(key)
@@ -148,9 +166,15 @@ def load_panel(conn: sqlite3.Connection, first_dt: str | None = None, last_dt: s
     f = np.array([fixed.get(k, 1.0) for k in keys])
     is_dm = np.array([k in demerger for k in keys])
     raw_gap = (df["open"] / df["prev_close"]).to_numpy()
+    # A listed split / bonus that the price did not follow (NSE list wrong or the date moved) is not applied:
+    # the stock is treated as bad data for 12 months instead of getting a fake 2x jump.
+    contradicts = (f != 1.0) & (np.abs(raw_gap / f - 1.0) > FACTOR_TOLERANCE)
+    f = np.where(contradicts, 1.0, f)
     dm_f = np.where((raw_gap > 0.2) & (raw_gap < 1.0), raw_gap, 1.0)
     f = np.where(is_dm & (f == 1.0), dm_f, f)
-    has_ca = np.array([k in fixed or k in demerger for k in keys])
+    div = np.array([dividend.get(k, 0.0) for k in keys]) / df["prev_close"].to_numpy()
+    f = f * np.where((div > 0) & (div < 0.3), 1.0 - div, 1.0)
+    has_ca = np.array([k in fixed or k in demerger for k in keys]) & ~contradicts
     df["f"] = f
     # Price multiplier of a row = product of the factors of all LATER ex-dates of that symbol.
     df["cp"] = df.iloc[::-1].groupby("symbol", sort=False)["f"].cumprod().iloc[::-1]
@@ -160,7 +184,7 @@ def load_panel(conn: sqlite3.Connection, first_dt: str | None = None, last_dt: s
     # Gap check on adjusted prices: a >40% overnight move with no corporate action is bad data (unlisted split).
     prev_adj = df.groupby("symbol", sort=False)["adj_close"].shift(1)
     gap = (df["adj_open"] / prev_adj - 1.0).abs()
-    df["bad_gap"] = ((gap > GAP_LIMIT) & ~has_ca).astype(float)
+    df["bad_gap"] = (((gap > GAP_LIMIT) & ~has_ca) | contradicts).astype(float)
     df["med_turn_20d"] = (df.groupby("symbol", sort=False)["turnover_lacs"]
                             .rolling(20, min_periods=20).median().reset_index(level=0, drop=True))
 
@@ -469,7 +493,7 @@ def run_scan(capital: float, as_of: str | None, open_pos: dict[str, int], p: Par
         lines.append("  1. Trade ONLY on the first session after the month's last session, 09:15-09:30 AM, limit <= open +1%.")
         lines.append("  2. Skip a BUY locked at upper circuit; a SELL locked at lower circuit is retried the next morning.")
         lines.append("  3. Equal weight: each stock ≈ capital / 20. No stop-loss: exits happen only at the monthly rebalance.")
-        lines.append("  4. Never change the settings after a bad month (walk-forward test: re-tuning cut CAGR to 13.9%).")
+        lines.append("  4. Never change the settings after a bad month (walk-forward test: re-tuning cut CAGR to 11.7%).")
         lines.append("  5. Keep leftover cash in LIQUIDBEES / LIQUIDCASE.")
     report = "\n".join(lines)
     print(report)

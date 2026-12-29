@@ -126,7 +126,7 @@ def main() -> None:
         for k, v in res.items():
             ax.plot(pd.to_datetime(v["equity"].index), v["equity"] / 1e5, label=k, lw=1.4)
         ax.set_ylabel("Rs lakh (start Rs 5 lakh)")
-        ax.set_title("Engine #4 RSI-2 mean reversion: charges turn a 26% gross edge into ~9%")
+        ax.set_title("Engine #4 RSI-2 mean reversion: charges turn a 28% gross edge into ~11%")
         ax.grid(alpha=0.3)
         ax.legend(fontsize=8)
         fig.tight_layout()

@@ -56,40 +56,40 @@ Shared Pool [₹5L, Real LiqBees, 1x Slip] 1518700.0  18.60 -5.02    3.71    2.3
 
 === 7. ENGINE #3: 12-1M MOMENTUM TOP-20 (ADJUSTED PRICES, T+1 OPEN, CIRCUIT LOCKS, REAL LIQBEES) ===
                        scenario   n  win%   pf  charges       end  cagr%    dd%  calmar  sharpe
-           E3 [₹5L, 0.15% Slip] 324  48.8 1.67  40403.0 2297462.0  30.41 -37.37    0.81    1.12
-   E3 [₹5L, 2x Slip + ₹20 Brok] 323  48.6 1.65  55340.0 2252945.0  29.96 -37.95    0.79    1.11
-           E3 [₹2L, 0.15% Slip] 326  48.8 1.71  19376.0  945042.0  31.04 -36.68    0.85    1.14
-E3 [₹5L, Breadth50<45% -> Cash] 383  47.8 2.04  47646.0 1720960.0  24.01 -25.49    0.94    1.05
-  Top-10 trades = 80% of net profit | Circuit blocks: {'buy_upper': 3, 'sell_lower': 6, 'missing_exit': 0}
+           E3 [₹5L, 0.15% Slip] 329  48.6 1.85  43414.0 2460030.0  31.97 -35.96    0.89    1.16
+   E3 [₹5L, 2x Slip + ₹20 Brok] 327  47.4 1.77  56713.0 2276214.0  30.20 -36.42    0.83    1.12
+           E3 [₹2L, 0.15% Slip] 332  48.8 1.86  20554.0  982893.0  31.94 -35.20    0.91    1.17
+E3 [₹5L, Breadth50<45% -> Cash] 391  46.0 1.96  45217.0 1575029.0  22.11 -31.01    0.71    0.98
+  Top-10 trades = 69% of net profit | Circuit blocks: {'buy_upper': 3, 'sell_lower': 6, 'missing_exit': 0}
 
 === 8. MIX ENGINES (SEPARATE SLEEVES, YEARLY REBALANCE + 0.15% FRICTION, REAL LIQBEES, BEFORE TAX) ===
   Window: 2021-03-31 -> 2026-12-28 (5.74 years)
                         portfolio    end_eq  cagr%    dd%  calmar  sharpe
                Engine #1 v3 alone 1315874.0  18.35  -4.60    3.98    2.65
                Engine #2 W3 alone  895199.0  10.67 -11.19    0.95    1.07
-               Engine #3 E3 alone 2297164.0  30.40 -37.37    0.81    1.12
+               Engine #3 E3 alone 2459710.0  31.96 -35.96    0.89    1.16
              Nifty 50 (NIFTYBEES)  919254.0  11.18 -16.11    0.69    0.92
-       MIX-GROWTH 60% v3 + 40% E3 1691854.0  23.64 -14.87    1.59    1.84
-              MIX 50% v3 + 50% E3 1786367.0  24.82 -18.97    1.31    1.63
-MIX-TRIO 40% v3 + 20% W3 + 40% E3 1580971.0  22.19 -15.90    1.40    1.70
-MIX-BALANCED Risk-Parity v3+W3+E3 1290789.0  17.95  -6.84    2.62    2.29
+       MIX-GROWTH 60% v3 + 40% E3 1753315.0  24.41 -14.60    1.67    1.88
+              MIX 50% v3 + 50% E3 1863283.0  25.74 -18.31    1.41    1.67
+MIX-TRIO 40% v3 + 20% W3 + 40% E3 1637755.0  22.94 -15.57    1.47    1.74
+MIX-BALANCED Risk-Parity v3+W3+E3 1301498.0  18.12  -6.71    2.70    2.31
               MIX 70% v3 + 30% W3 1176260.0  16.06  -3.29    4.89    2.70
 
   Calendar-year returns % (every year):
                                     2021  2022   2023   2024   2025   2026
 Engine #1 v3 alone                 11.56  6.14   6.73  21.71  27.39  34.32
 Engine #2 W3 alone                 -1.79 -2.59  12.96  13.78  35.88   7.18
-Engine #3 E3 alone                 32.24  0.61  62.78  44.38  -4.09  53.19
+Engine #3 E3 alone                 33.03  0.49  76.10  44.68  -5.00  52.04
 Nifty 50 (NIFTYBEES)               19.49  5.46  21.01  10.36  11.66  -2.16
-MIX-GROWTH 60% v3 + 40% E3         19.84  3.67  29.35  29.90  14.12  42.04
-MIX 50% v3 + 50% E3                21.90  3.06  35.01  32.01  10.82  43.98
-MIX-TRIO 40% v3 + 20% W3 + 40% E3  17.17  1.93  30.47  28.27  15.84  36.59
-MIX-BALANCED Risk-Parity v3+W3+E3  14.01  3.13  11.91  21.39  26.52  27.75
+MIX-GROWTH 60% v3 + 40% E3         20.15  3.61  34.70  30.00  13.73  41.44
+MIX 50% v3 + 50% E3                22.30  2.99  41.70  32.14  10.32  43.23
+MIX-TRIO 40% v3 + 20% W3 + 40% E3  17.48  1.87  35.82  28.37  15.44  35.99
+MIX-BALANCED Risk-Parity v3+W3+E3  14.27  3.11  12.79  21.45  26.42  27.58
 MIX 70% v3 + 30% W3                 7.56  3.49   8.37  19.01  29.93  26.12
 
   Daily return correlation:
           v3     W3     E3  Nifty
-v3     1.000  0.068  0.106  0.065
+v3     1.000  0.068  0.105  0.065
 W3     0.068  1.000  0.299  0.326
-E3     0.106  0.299  1.000  0.606
+E3     0.105  0.299  1.000  0.606
 Nifty  0.065  0.326  0.606  1.000

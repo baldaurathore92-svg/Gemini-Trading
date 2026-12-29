@@ -16,7 +16,7 @@ Rules (fixed before testing; the backtest also shows a parameter grid, a walk-fo
 Prices are adjusted for bonus, split, consolidation and demerger (engine3_momentum.load_panel), so a corporate
 action never looks like a crash. Data: the same SQLite as daily_scanner_vps.py, refreshed from NSE unless --no-fetch.
 
-⚠️ Research engine: after delivery charges (STT 0.1% each side) it earned ~9% a year 2021-26 with a -17% drawdown,
+⚠️ Research engine: after delivery charges (STT 0.1% each side) it earned ~10.8% a year 2021-26 with a -16% drawdown,
 below Nifty, and it lowered every mix of Engines #1-#3 (reports/engine4/REPORT.md). Not part of run_all_engines_vps.py.
 
 Usage (cron after daily_scanner_vps.py, e.g. 19:15 IST daily; orders at the next open):
