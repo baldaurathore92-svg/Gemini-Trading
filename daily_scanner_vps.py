@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 """Production Daily EOD Scanner for Small VPS (NSE Cash Delivery — Zero F&O Trading).
 
-Strategy: Champion v3 (U5 + Amihud Stealth Absorption <= 1.0x — Clean 914-Day Audit: Win 73.7% / PF 5.85 / DD -4.69%)
+Strategy: Engine #1 — Champion v3 (U5 + Amihud Stealth Absorption <= 1.0x)
+6.5-yr audit (2020-06..2026-12, ₹5L, before tax): 71 trades, Win 70.4%, PF 4.67, Pure CAGR 12.2%, DD -4.7%
+(17.4% CAGR with real LiquidBees). Rules were tuned on 2023-26, so expect less going forward.
 - Universe: Pure Non-F&O Cash Midcaps (>=₹25 Cr, ATR 1.5-5.5%, Deliv% >= 38%, Amihud <= 1.0x) + #1 Gold/Silver ETF (0% STT).
 - Automatically downloads NSE Cash & F&O Bhavcopy (Mon-Sun incl. special weekend sessions, DATE1/TradDt & Min-Row guards) + Official NSE Holiday Calendar + Corporate Actions.
 - Computes Market Breadth Regime (GREEN / YELLOW / RED) + Intra-day & Open-Position 30d Correlation Guard (<=0.55).
@@ -60,6 +62,11 @@ DOWNLOAD_PACE_SEC = 0.20    # Brief pause between requests during multi-day down
 MIN_CASH_ROWS = 1500        # 4-yr NSE EQ+BE min is 1,951 (current ~2,900) — rejects truncated/corrupt CSVs
 MIN_EQ_SCAN_ROWS = 1400     # 4-yr NSE EQ-only min is 1,679 (current ~2,830) — scan-time sanity guard
 MIN_FO_ROWS = 140           # 4-yr NSE F&O STF min is 178 (current ~215) — rejects truncated/corrupt ZIPs
+MIN_FO_STOCKS_SCAN = 100    # Scan-time STF guard (NSE listed only ~136 stock futures in 2020; ~220 today)
+LOOKBACK_SESSIONS = 400     # Sessions loaded per scan: EMA50 from 400 sessions == backtest's full-history EMA50
+SYMBOL_CHANGE_URL = "https://nsearchives.nseindia.com/content/equities/symbolchange.csv"
+SYMBOL_CHANGE_PATH = BASE_DIR / "data" / "nse_symbolchange.csv"
+SYMBOL_CHANGE_MAX_AGE_DAYS = 7
 MIN_ETF_ROWS = 100          # Official NSE ETF Master has ~250+ ETFs — rejects broken responses
 
 CASH_URL = "https://nsearchives.nseindia.com/products/content/sec_bhavdata_full_{ddmmyyyy}.csv"
@@ -235,6 +242,10 @@ def _sync_and_load_rename_map(
 ) -> tuple[dict[str, str], list[tuple[str, str, str]]]:
     """Load verified symbol_renames (old_sym -> canonical_sym) AND auto-detect any newly renamed
     NSE stocks/ETFs inside df_win via exact consecutive-day close == prev_close continuity.
+
+    Two sources fill the table: NSE's official symbolchange.csv (refreshed weekly by _sync_nse_symbol_changes,
+    catches renames with suspension gaps) and this exact-paisa next-session detector (catches the few renames
+    NSE's list misses, e.g. SETFGOLD -> SBIGOLD and SETFNIF50 -> SBINIFTY50 on 2026-10-30).
     """
     has_tbl = conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='symbol_renames'").fetchone()
     direct: dict[str, tuple[str, str, str, float]] = {}
@@ -271,10 +282,11 @@ def _sync_and_load_rename_map(
             used_new = {v[0] for v in direct.values()}
             for osym, oi, oldt, olc in ended:
                 matches = []
-                for gap in (1, 2, 3):
-                    for nsym, nfdt, nfpc in started_by_i.get(oi + gap, []):
-                        if nsym != osym and nfpc is not None and abs(nfpc - olc) <= 0.05:
-                            matches.append((gap, nsym, nfdt))
+                # STRICT: exact paisa (old last Close == new first Prev_Close) on the very next session only, so a
+                # coincidental IPO / relisting can never be stitched. Gapped renames come from NSE's official list.
+                for nsym, nfdt, nfpc in started_by_i.get(oi + 1, []):
+                    if nsym != osym and nfpc is not None and abs(nfpc - olc) < 0.005:
+                        matches.append((1, nsym, nfdt))
                 if len(matches) == 1:
                     _, nsym, nfdt = matches[0]
                     if nsym not in used_new:
@@ -340,6 +352,76 @@ def _detect_missing_gaps(
     recent_30_eod = sorted(eod_dts)[-30:]
     fo_gaps = [dt for dt in recent_30_eod if dt not in fo_dts]
     return recent_gaps, older_gaps, fo_gaps
+
+
+def _sync_nse_symbol_changes(conn: sqlite3.Connection, sess: requests.Session) -> list[str]:
+    """Weekly refresh of NSE's official symbol-change list into symbol_renames (atomic file, never shrinks the table).
+
+    Every listed old -> new pair is stored; a pair the exact-paisa detector already found is kept as it is.
+    canonical_sym is then recomputed for every row so chains (IBULISL -> YAARII -> YAARI) resolve to the newest name.
+    """
+    warnings_out: list[str] = []
+    age = (time.time() - SYMBOL_CHANGE_PATH.stat().st_mtime) / 86400.0 if SYMBOL_CHANGE_PATH.exists() else None
+    if age is None or age >= SYMBOL_CHANGE_MAX_AGE_DAYS:
+        try:
+            r = _http_get_with_retry(sess, SYMBOL_CHANGE_URL, timeout=20)
+            text = r.content.decode("utf-8-sig", "replace") if r.status_code == 200 else ""
+            if r.status_code == 200 and "OLD SYMBOL" in text[:300].upper() and text.count("\n") >= 500:
+                tmp_p = SYMBOL_CHANGE_PATH.with_suffix(".csv.tmp")
+                tmp_p.write_bytes(r.content)
+                tmp_p.replace(SYMBOL_CHANGE_PATH)
+                print(f"[SYNC] Official NSE Symbol-Change List refreshed ({text.count(chr(10)) - 1} renames)")
+            else:
+                msg = f"NSE Symbol-Change List refresh rejected: HTTP {r.status_code}; using cached copy"
+                print(f"[SYNC WARN] {msg}", file=sys.stderr)
+                warnings_out.append(msg)
+        except Exception as exc:
+            msg = f"NSE Symbol-Change List refresh failed: {type(exc).__name__}: {exc}; using cached copy"
+            print(f"[SYNC WARN] {msg}", file=sys.stderr)
+            warnings_out.append(msg)
+    if not SYMBOL_CHANGE_PATH.exists():
+        return warnings_out
+    pairs: dict[str, tuple[str, str]] = {}
+    for raw in csv.DictReader(io.StringIO(SYMBOL_CHANGE_PATH.read_text(encoding="utf-8-sig", errors="replace"))):
+        row = {(k or "").strip().upper(): (v or "").strip() for k, v in raw.items()}
+        old, new = row.get("OLD SYMBOL", "").upper(), row.get("NEW SYMBOL", "").upper()
+        try:
+            eff = datetime.strptime(row.get("EFFECTIVE DATE", "").title(), "%d-%b-%Y").strftime("%Y-%m-%d")
+        except ValueError:
+            continue
+        if old and new and old != new and (old not in pairs or eff > pairs[old][1]):
+            pairs[old] = (new, eff)
+    known = {r[0] for r in conn.execute("SELECT old_sym FROM symbol_renames").fetchall()}
+    todo = {o: v for o, v in pairs.items() if o not in known}
+    last_close: dict[str, tuple[str, float]] = {}
+    if todo:
+        ph = ",".join("?" * len(todo))
+        for sym, last, close in conn.execute(
+            f"SELECT e.symbol, e.dt, e.close FROM eod_bhav e JOIN (SELECT symbol, MAX(dt) AS dt FROM eod_bhav "
+            f"WHERE symbol IN ({ph}) GROUP BY symbol) m ON e.symbol = m.symbol AND e.dt = m.dt",
+            list(todo),
+        ).fetchall():
+            last_close[sym] = (last, float(close))
+    rows = [
+        (old, new, new, last_close.get(old, (eff, 0.0))[0], eff, last_close.get(old, (eff, 0.0))[1])
+        for old, (new, eff) in todo.items()
+    ]
+    if rows:
+        conn.executemany("INSERT OR IGNORE INTO symbol_renames VALUES (?,?,?,?,?,?)", rows)
+    direct = dict(conn.execute("SELECT old_sym, new_sym FROM symbol_renames").fetchall())
+
+    def _resolve(sym: str) -> str:
+        seen = {sym}
+        while sym in direct and direct[sym] not in seen:
+            sym = direct[sym]
+            seen.add(sym)
+        return sym
+
+    conn.executemany("UPDATE symbol_renames SET canonical_sym = ? WHERE old_sym = ?", [(_resolve(o), o) for o in direct])
+    conn.commit()
+    if rows:
+        print(f"[SYNC] symbol_renames: +{len(rows)} official NSE renames ({len(direct)} total)")
+    return warnings_out
 
 
 def sync_recent_days(conn: sqlite3.Connection, lookback_days: int = GAP_RETRY_LOOKBACK_DAYS) -> list[str]:
@@ -640,6 +722,7 @@ def sync_recent_days(conn: sqlite3.Connection, lookback_days: int = GAP_RETRY_LO
         print(f"[SYNC WARN] {msg}", file=sys.stderr)
         warnings_out.append(msg)
 
+    warnings_out += _sync_nse_symbol_changes(conn, sess)
     sess.close()
     return warnings_out
 
@@ -743,8 +826,8 @@ def run_daily_scan(
     dts = [
         r[0]
         for r in conn.execute(
-            "SELECT DISTINCT dt FROM eod_bhav WHERE dt <= ? ORDER BY dt DESC LIMIT 200",
-            (latest_dt,),
+            "SELECT DISTINCT dt FROM eod_bhav WHERE dt <= ? ORDER BY dt DESC LIMIT ?",
+            (latest_dt, LOOKBACK_SESSIONS),
         ).fetchall()
     ]
     if not dts:
@@ -834,10 +917,10 @@ def run_daily_scan(
     }
     conn.close()
 
-    if len(fo_syms) < MIN_FO_ROWS and not allow_stale:
+    if len(fo_syms) < MIN_FO_STOCKS_SCAN and not allow_stale:
         msg = (
             f"🛑 CORRUPT F&O DATA GUARD BLOCKED SCAN: F&O list for {fo_dt} has only {len(fo_syms)} STF symbols "
-            f"(< {MIN_FO_ROWS} minimum). Refusing to scan with incomplete F&O exclusion list!"
+            f"(< {MIN_FO_STOCKS_SCAN} minimum). Refusing to scan with incomplete F&O exclusion list!"
         )
         print(msg, file=sys.stderr)
         _send_telegram_if_configured(msg)
@@ -962,7 +1045,8 @@ def run_daily_scan(
     mode_lbl = f" | Risk {eff_risk*100:.2f}%"
     if half_risk:
         mode_lbl += " (HALF-RISK)"
-    strat_lbl = f"Champion v3 (U5+Amihud<={amihud_max:.1f}x: PF 5.85 / Win 73.7%)" if amihud_max is not None else "Classic U5 (No Amihud: PF 3.29)"
+    strat_lbl = (f"Engine #1 Champion v3 (U5+Amihud<={amihud_max:.1f}x | 6.5y audit: PF 4.67 / Win 70.4%)"
+                 if amihud_max is not None else "Classic U5 (No Amihud | 6.5y audit: PF 2.79)")
     lines.append(f"NSE DAILY CASH SCANNER — {strat_lbl} | Date: {latest_dt} | Cap: ₹{tot_eq:,.0f}{mode_lbl}")
     lines.append(
         f"Portfolio -> Open Slots: {len(open_positions_map)}/{max_pos_eff} ({slots_left} free) | "
@@ -1210,7 +1294,7 @@ def run_daily_scan(
     )
     lines.append(pd.DataFrame(out_rows).to_string(index=False))
     lines.append(f"Remaining Free Cash after these orders: ₹{rem_cash:,.0f} (keep in LIQUIDBEES / LIQUIDCASE)")
-    lines.append("\nExecution Rules for Tomorrow (Champion v3 — Clean 914-Day + Amihud<=1.0x + Upstox 1-Min Verified):")
+    lines.append("\nExecution Rules for Tomorrow (Engine #1 Champion v3 — U5 + Amihud<=1.0x):")
     lines.append("  1. Entry: 09:30 AM Marketable Limit Buy (LTP+0.10%, <=MaxBuy). Skip if >8x news/circuit frenzy spike.")
     lines.append("  2. Pre-Buy Check: No Qtr Result/Board Meeting in next 3 days, Circuit >= 10%, Spread <= 0.15%.")
     lines.append("  3. On Fill: Immediately place Broker Hard SL-Limit at Hard_SL (Limit 0.3% below trigger).")

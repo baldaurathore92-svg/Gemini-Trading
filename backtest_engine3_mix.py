@@ -21,7 +21,6 @@ import sqlite3
 import time
 from pathlib import Path
 
-import numpy as np
 import pandas as pd
 
 import backtest_champion_v2_u5 as G
@@ -31,37 +30,9 @@ CAPITAL = 500_000.0
 FRICTION = 0.0015  # cost of moving money between engines at the yearly rebalance
 
 
-def mix(curves: dict[str, pd.Series], weights: dict[str, float] | str, friction: float = FRICTION) -> pd.Series:
-    """Value of a portfolio that holds the engines in `weights` and rebalances on the first session of every
-    calendar year. weights='riskparity' sets each year's weights to 1 / trailing-252-day volatility."""
-    df = pd.DataFrame(curves).dropna()
-    rets = df.pct_change().fillna(0.0)
-    names = list(df.columns)
-    value = CAPITAL
-    out = []
-    hold = None
-    year = None
-    for i, dt in enumerate(df.index):
-        if dt[:4] != year:
-            year = dt[:4]
-            if weights == "riskparity":
-                hist = rets.iloc[max(0, i - 252):i]
-                vol = hist.std() if len(hist) >= 60 else pd.Series(1.0, index=names)
-                w = (1.0 / vol.replace(0, np.nan)).fillna(0.0)
-                w = (w / w.sum()).to_dict()
-            else:
-                w = weights
-            target = {n: value * w.get(n, 0.0) for n in names}
-            if hold is not None:
-                value -= friction * sum(abs(hold[n] - target[n]) for n in names) / 2
-                target = {n: value * w.get(n, 0.0) for n in names}
-            hold = target
-        else:
-            for n in names:
-                hold[n] *= 1.0 + rets.at[dt, n]
-        value = sum(hold.values())
-        out.append(value)
-    return pd.Series(out, index=df.index)
+def mix(curves: dict[str, pd.Series], weights, friction: float = FRICTION) -> pd.Series:
+    """Same yearly-rebalanced mix as backtest_champion_v2_u5.mix_engines."""
+    return G.mix_engines(curves, weights, friction, CAPITAL)
 
 
 def rebase(s: pd.Series, start: str, end: str) -> pd.Series:

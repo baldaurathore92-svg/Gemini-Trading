@@ -1,4 +1,29 @@
-# NSE Cash Delivery Swing Quant — Master Trading Notes (Champion v3: `U5 + Amihud <= 1.0x`, Clean 914-Day Audit)
+# NSE Cash Delivery Swing Quant — Master Trading Notes (Engine #1 v3 + Engine #2 W3 + Engine #3 Momentum + MIX)
+
+## 0. ताज़ा 6.5-साल ऑडिट (2020-06 .. 2026-12, ₹5 लाख, असली सालाना LiquidBees, tax से पहले)
+
+यह हिस्सा सबसे नया है; नीचे के पुराने हिस्सों के नंबर (914-दिन, PF 5.85) 2023-26 के in-sample हैं।
+`python3 backtest_champion_v2_u5.py` से सारे नंबर दोबारा बनते हैं (sections 3-8)।
+
+| Engine / Mix | CAGR | Max DD | नोट |
+|---|---|---|---|
+| Engine #1 v3 (pure, 0% cash ब्याज) | 12.2% | −4.7% | 71 trades, Win 70.4%, PF 4.67 |
+| Engine #1 v3 + असली LiquidBees | 17.4% | −4.6% | नियम 2023-26 पर बने: आगे कम उम्मीद रखें |
+| Engine #2 W3 (5 offsets) | 11.8% – 15.7% | −8.4% से −14.4% | |
+| Shared-Pool v3 + W3 | 18.6% | −5.0% | |
+| Engine #3 Momentum Top-20 (2021-04 से) | 30.4% | **−37.4%** | 324 trades, Top-10 trades = 80% मुनाफ़ा; walk-forward 13.9% |
+| **MIX-GROWTH 60% v3 + 40% E3** | **23.6%** | **−14.9%** | हर साल मुनाफ़ा (2022: +3.7%) |
+| MIX-TRIO 40% v3 + 20% W3 + 40% E3 | 22.2% | −15.9% | |
+| MIX-BALANCED Risk-Parity | 18.0% | −6.8% | |
+| Nifty 50 (NIFTYBEES) | 11.2% | −16.1% | |
+
+रोज़ का एक command: `python3 run_all_engines_vps.py --capital 500000 --mix growth` (cron 19:15 IST)।
+Engine #3 की पूरी report: `reports/engine3/REPORT.md`।
+
+---
+
+<!-- पुराने नोट्स -->
+## (पुराने नोट्स) Champion v3: `U5 + Amihud <= 1.0x`, 914-दिन ऑडिट (2023-26, in-sample)
 
 > **अंतिम अपडेट:** `2026-12-29` | **डेटाबेस:** `100% Holiday-Clean` (`988` रियल NSE ट्रेडिंग दिन जिनमें `7` असली Weekend Sessions शामिल, `914` पोस्ट-वॉर्मअप दिन, `0` हॉलिडे डुप्लिकेट, `0` स्प्लिट लीक, `799` Major NSE Corporate Actions, `20` Official NSE CM Holidays, `8.66L` Upstox + `7.20L` Angel One 1-Min बार्स) | **ब्रोकरेज/चार्जेस:** पोस्ट-अप्रैल 2026 सटीक NSE कॉन्ट्रैक्ट-नोट (`0.246%` स्टॉक डिलीवरी, `0.038%` Gold/Silver ETF, `0.085%` इंट्राडे) + Strict Partial (`Book 50%` पहले, फिर `Target`) + Strict `T+1 Open` एग्जिट।
 

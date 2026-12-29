@@ -18,7 +18,7 @@ Rules (fixed before testing; the backtest also shows a walk-forward and a parame
 Data: the same SQLite as daily_scanner_vps.py (eod_bhav, corp_actions, symbol_renames, nse_holidays), refreshed from
 NSE by daily_scanner_vps.sync_recent_days() unless --no-fetch is given.
 
-Usage:
+Usage on VPS (cron after daily_scanner_vps.py, e.g. 19:15 IST daily; orders only on the month's last session):
   python3 engine3_momentum.py --capital 200000                       # today's Top-20 and orders
   python3 engine3_momentum.py --capital 200000 --open TCS:12,RELIANCE:20  # with current holdings (SYM:QTY)
   python3 engine3_momentum.py --capital 200000 --no-fetch --date 2026-11-30
@@ -425,44 +425,56 @@ def run_scan(capital: float, as_of: str | None, open_pos: dict[str, int], p: Par
     off = risk_off(piv, latest, p)
     b50 = piv["breadth50"].get(latest)
 
-    print("=" * 96)
-    print(f"ENGINE #3 — {p.label()} MOMENTUM | Date: {latest} | Capital: ₹{capital:,.0f} | Slot: ₹{target_val:,.0f}")
-    print(f"Breadth50: {b50 * 100:.1f}% | NIFTYBEES < 200DMA: {bool(piv['nifty_below_200'].get(latest, False))} | "
-          f"Regime filter: {p.regime} -> {'RISK-OFF (all cash)' if off else 'invested'}")
+    lines: list[str] = ["=" * 96]
+    lines.append(f"ENGINE #3 — {p.label()} MOMENTUM (NSE Cash Delivery) | Date: {latest} | Cap: ₹{capital:,.0f} | Slot: ₹{target_val:,.0f}")
+    lines.append(
+        f"Breadth50: {b50 * 100:.1f}% | NIFTYBEES < 200DMA: {'YES' if piv['nifty_below_200'].get(latest, False) else 'NO'} | "
+        f"Regime Filter: {p.regime} -> {'RISK-OFF 🛑 (100% LIQUIDBEES)' if off else 'INVESTED ✅'}"
+    )
     if month_end:
-        print(f"📅 REBALANCE DAY: today is the last NSE session of the month -> place orders at the open on {next_session}")
+        lines.append(f"📅 REBALANCE DAY: last NSE session of the month -> place orders at the open on {next_session}")
     else:
-        print(f"Not a rebalance day (next rebalance signal: last session of {latest[:7]}). List shown for reference.")
-    for w in warnings:
-        print("⚠️", w)
-    print("=" * 96)
+        lines.append(f"ℹ️ Not a rebalance day (next signal: last NSE session of {latest[:7]}). List shown for reference only.")
+    if warnings:
+        lines.append("⚠️ [DATA / SYNC WARNINGS]:")
+        lines.extend(f"   - {w}" for w in warnings)
+    lines.append("=" * 96)
     if rk.empty:
-        print("No eligible stocks (history too short?).")
-        return
-    top = rk.head(int(p.buffer * p.top_n)).copy()
-    top["rank"] = range(1, len(top) + 1)
-    rows = []
-    for sym, r in top.head(p.top_n).iterrows():
-        status = "HOLD" if sym in held else ("BUY" if sym in buy else "-")
-        qty = int(target_val / r["close"]) if status == "BUY" else (held.get(sym) or "")
-        rows.append({"Rank": int(r["rank"]), "Symbol": r["nse_symbol"], "Close": round(r["close"], 2),
-                     "Mom12-1%": round(r["mom"] * 100, 1), "Turn20dCr": round(r["med_turn_cr"], 1),
-                     "Action": status, "Qty": qty})
-    print(f"Top-{p.top_n} by {p.lookback_m}-{p.skip_m} month momentum (held stocks stay while rank <= "
-          f"{int(p.buffer * p.top_n)}):")
-    print(pd.DataFrame(rows).to_string(index=False))
-    if held:
-        print("\nYour holdings:")
-        for sym, q in held.items():
-            rnk = (list(rk.index).index(sym) + 1) if sym in rk.index else None
-            act = "SELL at next open" if sym in sell else "HOLD"
-            print(f"  - {sym}: qty {q} | rank {rnk or 'not eligible'} -> {act}")
-    if month_end:
-        print("\nOrders for the next open:")
-        print("  SELL: " + (", ".join(sell) if sell else "-"))
-        print("  BUY : " + (", ".join(f"{rk.loc[s, 'nse_symbol']} x{int(target_val / rk.loc[s, 'close'])}" for s in buy) if buy else "-"))
-        print("  Rules: limit price <= open +1%; skip a stock locked at upper circuit; if a sell is locked at "
-              "lower circuit, sell next day. Keep leftover cash in LIQUIDBEES.")
+        lines.append("No eligible stocks (history too short?).")
+    else:
+        top = rk.head(int(p.buffer * p.top_n)).copy()
+        top["rank"] = range(1, len(top) + 1)
+        rows = []
+        for sym, r in top.head(p.top_n).iterrows():
+            status = "HOLD" if sym in held else ("BUY" if sym in buy else "-")
+            qty = int(target_val / r["close"]) if status == "BUY" else (held.get(sym) or "")
+            rows.append({"Rank": int(r["rank"]), "Symbol": r["nse_symbol"], "Close": round(r["close"], 2),
+                         "Mom12-1%": round(r["mom"] * 100, 1), "Turn20dCr": round(r["med_turn_cr"], 1),
+                         "Action": status, "Qty": qty})
+        lines.append(f"\nTop-{p.top_n} by {p.lookback_m}-{p.skip_m} Month Momentum (held stocks stay while rank <= "
+                     f"{int(p.buffer * p.top_n)}):")
+        lines.append(pd.DataFrame(rows).to_string(index=False))
+        if held:
+            lines.append("\n[OPEN POSITION CHECK]")
+            for sym, q in held.items():
+                rnk = (list(rk.index).index(sym) + 1) if sym in rk.index else None
+                act = "🚨 SELL at next open" if sym in sell else "HOLD ✅"
+                lines.append(f"  - {sym}: Qty={q} | Rank {rnk or 'not eligible'} -> {act}")
+        if month_end:
+            lines.append("\nOrders for the next open:")
+            lines.append("  SELL: " + (", ".join(sell) if sell else "-"))
+            lines.append("  BUY : " + (", ".join(f"{rk.loc[s, 'nse_symbol']} x{int(target_val / rk.loc[s, 'close'])}"
+                                               for s in buy) if buy else "-"))
+        lines.append("\nExecution Rules (Engine #3):")
+        lines.append("  1. Trade ONLY on the first session after the month's last session, 09:15-09:30 AM, limit <= open +1%.")
+        lines.append("  2. Skip a BUY locked at upper circuit; a SELL locked at lower circuit is retried the next morning.")
+        lines.append("  3. Equal weight: each stock ≈ capital / 20. No stop-loss: exits happen only at the monthly rebalance.")
+        lines.append("  4. Never change the settings after a bad month (walk-forward test: re-tuning cut CAGR to 13.9%).")
+        lines.append("  5. Keep leftover cash in LIQUIDBEES / LIQUIDCASE.")
+    report = "\n".join(lines)
+    print(report)
+    if as_of is None:
+        dsv._send_telegram_if_configured(report)
 
 
 def main() -> None:
