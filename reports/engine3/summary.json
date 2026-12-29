@@ -1,0 +1,86 @@
+{
+  "window": [
+    "2021-03-31",
+    "2026-12-28"
+  ],
+  "e3": {
+    "E3 ₹5L (default)": {
+      "trades": 324,
+      "win%": 48.8,
+      "pf": 1.67,
+      "charges": 40403.0,
+      "avg_positions": 19.6,
+      "buy_upper": 3,
+      "sell_lower": 6,
+      "missing_exit": 0,
+      "end": 2297462.0,
+      "cagr%": 30.4,
+      "dd%": -37.37,
+      "calmar": 0.81,
+      "sharpe": 1.12
+    },
+    "E3 ₹5L 2x slippage + ₹20/order": {
+      "trades": 323,
+      "win%": 48.6,
+      "pf": 1.65,
+      "charges": 55340.0,
+      "avg_positions": 19.6,
+      "buy_upper": 3,
+      "sell_lower": 6,
+      "missing_exit": 0,
+      "end": 2252945.0,
+      "cagr%": 29.96,
+      "dd%": -37.95,
+      "calmar": 0.79,
+      "sharpe": 1.11
+    },
+    "E3 ₹2L": {
+      "trades": 326,
+      "win%": 48.8,
+      "pf": 1.71,
+      "charges": 19376.0,
+      "avg_positions": 19.6,
+      "buy_upper": 3,
+      "sell_lower": 6,
+      "missing_exit": 0,
+      "end": 945042.0,
+      "cagr%": 31.04,
+      "dd%": -36.68,
+      "calmar": 0.85,
+      "sharpe": 1.14
+    },
+    "E3 ₹2L Top-10": {
+      "trades": 209,
+      "win%": 53.1,
+      "pf": 1.58,
+      "charges": 20961.0,
+      "avg_positions": 9.8,
+      "buy_upper": 2,
+      "sell_lower": 3,
+      "missing_exit": 0,
+      "end": 945588.0,
+      "cagr%": 31.05,
+      "dd%": -42.42,
+      "calmar": 0.73,
+      "sharpe": 1.07
+    },
+    "E3 ₹5L no idle-cash interest": {
+      "trades": 324,
+      "win%": 48.8,
+      "pf": 1.67,
+      "charges": 40311.0,
+      "avg_positions": 19.6,
+      "buy_upper": 3,
+      "sell_lower": 6,
+      "missing_exit": 0,
+      "end": 2286851.0,
+      "cagr%": 30.3,
+      "dd%": -37.39,
+      "calmar": 0.81,
+      "sharpe": 1.12
+    }
+  },
+  "top10_share_of_profit%": 80.07465888675547,
+  "v3_trades": 70,
+  "seconds": 145
+}
