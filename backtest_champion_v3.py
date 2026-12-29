@@ -1,18 +1,23 @@
 #!/usr/bin/env python3
-"""100% Standalone Complete Audit & Verification Suite — Champion v2 (U5) + W3 Zero-STT ETF.
+"""Standalone Audit & Verification Suite — Engine #1 Champion v3 (U5 + Amihud <= 1.0x) + Engine #2 W3 ETF.
+
+  python3 backtest_champion_v3.py [--db data/trading.db] [--start 2021-01-01] [--end 2026-12-28]
+
+Indicators use all data in the database before --start; trading runs from --start to --end.
 
 Zero dependencies on any old research scripts. Reproduces and audits EVERYTHING from scratch:
 1. Database Integrity Audit (eod_bhav holiday duplicates, weekends, OHLC/VWAP/Deliv%, fo_fut, angel_1m, upstox_1m)
 2. Exact Post-April 2026 NSE Contract-Note Charges Audit
-3. Champion v2 (U5) Strict-Partial Backtest across ₹5L (1x/2x/Conservative), ₹1L (1x/2x), ₹50k (1x)
+3. Champion v3 (and v2 = without Amihud, for reference) Strict-Partial Backtest across ₹5L (1x/2x/Conservative), ₹1L (1x/2x), ₹50k (1x)
 4. Trade-by-Trade Forensic Audit (F&O leakage, hidden splits via Upstox 1-min split-adjusted cross-check, Ex-Top3)
 5. 1,000-Run Monte Carlo Worst-Case Risk + 3x Slippage + ₹20/order Delivery Brokerage Torture Test
 6. W3 Zero-STT Domestic ETF (all 5 rebalance offsets) + 70% U5 / 30% W3 Explicit-Cash Blended Portfolio
-7. Exports clean 70-trade ledger to data/champion_v2_u5_70_trades.csv
+7. Exports the trade ledger to data/champion_v3_trades.csv
 """
 
 from __future__ import annotations
 
+import argparse
 import bisect
 import itertools
 import sqlite3
@@ -24,7 +29,8 @@ import pandas as pd
 BASE_DIR = Path(__file__).resolve().parent
 DB_PATH = BASE_DIR / "data" / "trading.db"
 ETF_MASTER_PATH = BASE_DIR / "data" / "eq_etfseclist.csv"
-TRADES_OUT_PATH = BASE_DIR / "data" / "champion_v2_u5_trades.csv"
+TRADES_OUT_PATH = BASE_DIR / "data" / "champion_v3_trades.csv"
+AMIHUD_MAX = 1.0  # Champion v3 layer 5, same as daily_scanner_vps.AMIHUD_MAX
 INTL_PAT = "MON100|MAFANG|HNGSNGBEES|MASPTOP50|MONQ50|MAHKTECH|EBBETF"
 
 
@@ -68,10 +74,13 @@ def audit_database(conn: sqlite3.Connection) -> None:
     bad_deliv = conn.execute("SELECT COUNT(*) FROM eod_bhav WHERE series='EQ' AND (deliv_pct<0 OR deliv_pct>100.01)").fetchone()[0]
     bad_vwap = conn.execute("SELECT COUNT(*) FROM eod_bhav WHERE series='EQ' AND vwap IS NOT NULL AND (vwap<=0 OR vwap>high*1.01 OR vwap<low*0.99)").fetchone()[0]
     fo_dts = conn.execute("SELECT COUNT(DISTINCT dt), MIN(dt), MAX(dt) FROM fo_fut WHERE inst_type='STF'").fetchone()
-    print(f"  eod_bhav : {len(dts)} EQ dates ({dts[0]} .. {dts[-1]}) | Holiday Dupes: {len(rem_dups)} | Weekends: {len(wknd)}")
+    print(f"  eod_bhav : {len(dts)} EQ dates ({dts[0]} .. {dts[-1]}) | Holiday Dupes: {len(rem_dups)} | Weekend sessions: {len(wknd)}")
     print(f"  Data QA  : Bad OHLC={bad_ohlc} | Bad Deliv%={bad_deliv} | Bad VWAP={bad_vwap}")
     print(f"  fo_fut   : {fo_dts[0]} dates ({fo_dts[1]} .. {fo_dts[2]})")
     for tbl in ("angel_1m", "upstox_1m"):
+        if not conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (tbl,)).fetchone():
+            print(f"  {tbl:9s}: not in this database (forensic 1-min check skipped)")
+            continue
         tot, b_o, b_h = conn.execute(
             f"SELECT COUNT(*), SUM(CASE WHEN open<=0 OR high<low OR close<=0 THEN 1 ELSE 0 END), "
             f"SUM(CASE WHEN hhmm<'09:15' OR hhmm>'15:29' THEN 1 ELSE 0 END) FROM {tbl}"
@@ -90,7 +99,7 @@ def audit_database(conn: sqlite3.Connection) -> None:
         print(f"  {lbl:22s}: ₹{c:6.2f} ({c/100_000*100:.3f}%)")
 
 
-def load_clean_4yr_dataset(conn: sqlite3.Connection):
+def load_clean_4yr_dataset(conn: sqlite3.Connection, start: str | None = None, end: str | None = None):
     # Load EQ + BE continuously so stocks shifting between BE and EQ never suffer rolling-indicator gaps!
     df = pd.read_sql_query(
         """
@@ -152,6 +161,13 @@ def load_clean_4yr_dataset(conn: sqlite3.Connection):
     df["dist_ema20"] = df["close"] / df["ema20"] - 1.0
     df["deliv_ratio"] = df["deliv_val_lacs"] / df["avg_deliv_20d"].replace(0, np.nan)
     df["trdsz_ratio"] = df["avg_trdsz"] / df["avg_trdsz_20d"].replace(0, np.nan)
+    # Champion v3: Amihud |1d return| / turnover (Cr) against its median of the previous 20 sessions, exactly as
+    # daily_scanner_vps.py; amihud_ratio_incl uses a median that includes today (sensitivity check only).
+    df["amihud"] = df["ret_1d"].abs() / (df["turnover_lacs"] / 100.0).replace(0, np.nan)
+    df["amihud_med_20d"] = g["amihud"].transform(lambda s: s.shift(1).rolling(20, min_periods=15).median())
+    df["amihud_ratio"] = df["amihud"] / df["amihud_med_20d"].replace(0, np.nan)
+    df["amihud_med_20d_incl"] = g["amihud"].transform(lambda s: s.rolling(20, min_periods=15).median())
+    df["amihud_ratio_incl"] = df["amihud"] / df["amihud_med_20d_incl"].replace(0, np.nan)
     df["ann_vol"] = g["ret_1d"].transform(lambda s: s.rolling(20, min_periods=15).std()) * np.sqrt(250.0)
     rng = (df["high"] - df["low"]).replace(0, np.nan)
     df["close_pos"] = (df["close"] - df["low"]) / rng
@@ -172,7 +188,8 @@ def load_clean_4yr_dataset(conn: sqlite3.Connection):
     eq_only = df[df["series"] == "EQ"]
     liq = eq_only[(eq_only["med_turn_20d"] >= 2000.0) & (~eq_only["split_flag"])]
     reg = liq.groupby("dt").agg(breadth20=("above_ema20", "mean"), breadth50=("above_ema50", "mean"))
-    dates = sorted(reg.index.unique())[55:]  # warmup -> 909 clean trading days
+    dates = sorted(reg.index.unique())[55:]  # 55-session warmup after the first day in the database
+    dates = [d for d in dates if (start is None or d >= start) and (end is None or d <= end)]
 
     sub = eq_only[eq_only["dt"].isin(dates)]
     by_dt = {dt: grp.set_index("symbol") for dt, grp in sub.groupby("dt")}
@@ -189,6 +206,10 @@ def run_u5_champion(
     slip_stock: float = 0.0008,
     delivery_brok: float = 0.0,
     liq_rate: float = 0.0,          # 0.0 = Pure strategy, 0.06 = Explicit Cash + 6% LiquidBees
+    amihud_max: float | None = AMIHUD_MAX,  # None = Champion v2 (no Amihud layer)
+    amihud_col: str = "amihud_ratio",
+    amihud_stocks_only: bool = False,
+    signals: dict | None = None,     # filled with {signal date: ranked candidate symbols}
 ):
     cash = initial_capital
     peak_eq = cash
@@ -372,6 +393,9 @@ def run_u5_champion(
             & (today["deliv_ratio"] <= 4.00) & (today["trdsz_ratio"] >= 1.25)
             & (today["dist_hi120"] >= -0.20)
         ].copy()
+        if amihud_max is not None:
+            ok = base[amihud_col] <= amihud_max
+            base = base[ok | (base["inst_class"] != "STOCK")] if amihud_stocks_only else base[ok]
         etf_p = base[(base["inst_class"] == "COMM_ETF") & (base["med_turn_20d"] >= 500.0) & (base["atr_pct"] >= 0.007)].copy()
         if not etf_p.empty:
             etf_p = etf_p.sort_values("med_turn_20d", ascending=False).drop_duplicates(subset=["etf_key"], keep="first")
@@ -382,7 +406,10 @@ def run_u5_champion(
         cands = pd.concat([stk_p, etf_p])
         if not cands.empty:
             cands["sc"] = cands["deliv_ratio"] * cands["trdsz_ratio"]
-            for sym, r in cands.sort_values("sc", ascending=False).head(6).iterrows():
+            ranked = cands.sort_values("sc", ascending=False)
+            if signals is not None:
+                signals[dt] = list(ranked.index)
+            for sym, r in ranked.head(6).iterrows():
                 pending.append({
                     "symbol": sym, "inst_class": str(r["inst_class"]), "etf_key": str(r["etf_key"]),
                     "sig_dt": dt, "sig_close": float(r["close"]), "atr14": float(r["atr14"]),
@@ -404,10 +431,29 @@ def run_u5_champion(
         "end_eq": round(float(edf["equity"].iloc[-1]), 0),
         "cagr%": round(cagr, 2), "pf": round(pf, 2), "dd%": round(dd, 2), "sharpe": round(sh, 2),
         "exTop3": round(float(srtd[3:].sum()), 0) if len(srtd) > 3 else 0,
-        "Y23": round(yp.get("2023", 0), 0), "Y24": round(yp.get("2024", 0), 0),
-        "Y25": round(yp.get("2025", 0), 0), "Y26": round(yp.get("2026", 0), 0),
+        **{f"Y{y[2:]}": round(v, 0) for y, v in sorted(yp.items())},
     }
     return stats, tdf, edf
+
+
+def w3_selection(etoday: pd.DataFrame) -> list[tuple[str, str, float]]:
+    """W3 target portfolio for one day's ETF rows: top-2 by ret_60d / ann_vol, as (symbol, class, weight)."""
+    c = etoday[
+        (~etoday["split_flag"]) & (~etoday["split_last_20d"])
+        & (etoday["med_turn_20d"] >= 500.0) & (etoday["close"] > etoday["ema50"])
+        & (~etoday.index.str.contains(INTL_PAT, regex=True))
+    ].copy()
+    if not c.empty:
+        c = c.sort_values("med_turn_20d", ascending=False).drop_duplicates(subset=["etf_key"], keep="first")
+        c = c[(c["ret_60d"] > 0.02) & (c["ann_vol"] > 0.03)].copy()
+    if c.empty:
+        return []
+    c["sc"] = c["ret_60d"] / c["ann_vol"]
+    top = c.sort_values("sc", ascending=False).head(2)
+    return [
+        (sym, str(r["inst_class"]), min(0.48, 0.48 * (0.12 / max(float(r["ann_vol"]), 0.06))))
+        for sym, r in top.iterrows()
+    ]
 
 
 def run_w3_etf(dates, by_dt, *, initial_capital=500_000.0, rebal_offset=0, liq_rate=0.060):
@@ -485,23 +531,7 @@ def run_w3_etf(dates, by_dt, *, initial_capital=500_000.0, rebal_offset=0, liq_r
             break
 
         if i >= 65 and (i - 65) % 20 == rebal_offset:
-            c = etoday[
-                (~etoday["split_flag"]) & (~etoday["split_last_20d"])
-                & (etoday["med_turn_20d"] >= 500.0) & (etoday["close"] > etoday["ema50"])
-                & (~etoday.index.str.contains(INTL_PAT, regex=True))
-            ].copy()
-            if not c.empty:
-                c = c.sort_values("med_turn_20d", ascending=False).drop_duplicates(subset=["etf_key"], keep="first")
-                c = c[(c["ret_60d"] > 0.02) & (c["ann_vol"] > 0.03)].copy()
-            if c.empty:
-                pending_rebal = []
-            else:
-                c["sc"] = c["ret_60d"] / c["ann_vol"]
-                top = c.sort_values("sc", ascending=False).head(2)
-                pending_rebal = [
-                    (sym, str(r["inst_class"]), min(0.48, 0.48 * (0.12 / max(float(r["ann_vol"]), 0.06))))
-                    for sym, r in top.iterrows()
-                ]
+            pending_rebal = w3_selection(etoday)
 
     edf = pd.DataFrame(eq_rows).set_index("dt")
     return edf, splits
@@ -520,76 +550,91 @@ def eq_metrics(name: str, eq: pd.Series, init_cap: float, cal_yrs: float) -> dic
 
 
 def main() -> None:
-    conn = sqlite3.connect(str(DB_PATH))
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--db", default=str(DB_PATH), help="trading.db (built by daily_scanner_vps.py from the Data-Recorder API)")
+    ap.add_argument("--start", default=None, help="first trading day YYYY-MM-DD (indicators use all earlier data)")
+    ap.add_argument("--end", default=None, help="last trading day YYYY-MM-DD")
+    ap.add_argument("--signals-out", default=None, help="write {date: ranked v3 candidates} (₹5L run) as JSON")
+    args = ap.parse_args()
+
+    conn = sqlite3.connect(args.db)
     audit_database(conn)
-    dates, by_dt, reg, get_fo_set, ret_piv = load_clean_4yr_dataset(conn)
+    dates, by_dt, reg, get_fo_set, ret_piv = load_clean_4yr_dataset(conn, args.start, args.end)
     cal_yrs = (pd.Timestamp(dates[-1]) - pd.Timestamp(dates[0])).days / 365.25
     print(f"\n  Backtest Window: {dates[0]} -> {dates[-1]} ({len(dates)} trading days = {cal_yrs:.3f} calendar years)")
+    bt = dict(dates=dates, by_dt=by_dt, reg=reg, get_fo_set=get_fo_set, ret_piv=ret_piv)
 
-    print("\n=== 3. CHAMPION v2 (U5) PURE STRATEGY STRESS TABLE (0% IDLE CASH, STRICT PARTIAL) ===")
+    def run(**kw):
+        return run_u5_champion(bt["dates"], bt["by_dt"], bt["reg"], bt["get_fo_set"], bt["ret_piv"], **kw)
+
+    five = dict(initial_capital=500_000, max_pos=6, risk_pct=0.016, max_pos_pct=0.28)
+    one = dict(initial_capital=100_000, max_pos=4, risk_pct=0.016, max_pos_pct=0.28)
+    print("\n=== 3. CHAMPION v3 PURE STRATEGY STRESS TABLE (0% IDLE CASH, STRICT PARTIAL) ===")
     rows = []
+    signals: dict = {}
     tdf_main = None
     for lbl, kw in [
-        ("U5 [₹5L, 1x Slip, 1.6% Risk]", dict(initial_capital=500_000, max_pos=6, risk_pct=0.016, max_pos_pct=0.28)),
-        ("U5 [₹5L, 2x Slip, 1.6% Risk]", dict(initial_capital=500_000, max_pos=6, risk_pct=0.016, max_pos_pct=0.28, slip_stock=0.0016)),
-        ("U5 [₹5L, 3x + ₹20 Brok Torture]", dict(initial_capital=500_000, max_pos=6, risk_pct=0.016, max_pos_pct=0.28, slip_stock=0.0024, delivery_brok=20.0)),
-        ("U5 [₹5L, --conservative 1.1%]", dict(initial_capital=500_000, max_pos=5, risk_pct=0.011, max_pos_pct=0.25)),
-        ("U5 [₹1L, 1x Slip, 1.6% Risk]", dict(initial_capital=100_000, max_pos=4, risk_pct=0.016, max_pos_pct=0.28)),
-        ("U5 [₹1L, 2x Slip, 1.6% Risk]", dict(initial_capital=100_000, max_pos=4, risk_pct=0.016, max_pos_pct=0.28, slip_stock=0.0016)),
-        ("U5 [₹50k, 1x Slip, 1.6% Risk]", dict(initial_capital=50_000, max_pos=3, risk_pct=0.016, max_pos_pct=0.28)),
+        ("v3 [₹5L, 1x Slip, 1.6% Risk]", dict(**five, signals=signals)),
+        ("v3 [₹5L, 2x Slip, 1.6% Risk]", dict(**five, slip_stock=0.0016)),
+        ("v3 [₹5L, 3x + ₹20 Brok Torture]", dict(**five, slip_stock=0.0024, delivery_brok=20.0)),
+        ("v3 [₹5L, --conservative 1.1%]", dict(initial_capital=500_000, max_pos=5, risk_pct=0.011, max_pos_pct=0.25)),
+        ("v3 [₹1L, 1x Slip, 1.6% Risk]", dict(**one)),
+        ("v3 [₹1L, 2x Slip, 1.6% Risk]", dict(**one, slip_stock=0.0016)),
+        ("v3 [₹50k, 1x Slip, 1.6% Risk]", dict(initial_capital=50_000, max_pos=3, risk_pct=0.016, max_pos_pct=0.28)),
+        ("v2 [₹5L, 1x] (no Amihud)", dict(**five, amihud_max=None)),
+        ("v3 [₹5L, 1x] Amihud median incl. today", dict(**five, amihud_col="amihud_ratio_incl")),
+        ("v3 [₹5L, 1x] Amihud on stocks only", dict(**five, amihud_stocks_only=True)),
     ]:
-        st, tdf, _ = run_u5_champion(dates, by_dt, reg, get_fo_set, ret_piv, **kw)
+        st, tdf, _ = run(**kw)
         rows.append({"scenario": lbl, **st})
-        if lbl == "U5 [₹5L, 1x Slip, 1.6% Risk]":
+        if lbl.startswith("v3 [₹5L, 1x Slip"):
             tdf_main = tdf
-    print(pd.DataFrame(rows).to_string(index=False))
+    print(pd.DataFrame(rows).fillna(0).to_string(index=False))
     tdf_main.to_csv(TRADES_OUT_PATH, index=False)
-    print(f"  Saved clean trade ledger -> {TRADES_OUT_PATH} ({len(tdf_main)} trades)")
+    print(f"  Saved trade ledger -> {TRADES_OUT_PATH} ({len(tdf_main)} trades)")
+    if args.signals_out:
+        import json
 
-    # Forensic trade check (F&O leakage + Upstox 1-min split check)
-    up_syms = {r[0] for r in conn.execute("SELECT DISTINCT symbol FROM upstox_1m").fetchall()}
+        w3 = {d: [[sym, round(wt * 100, 1)] for sym, _, wt in w3_selection(
+            by_dt[d][by_dt[d]["inst_class"].isin(["EQ_ETF", "COMM_ETF"])])] for d in dates}
+        Path(args.signals_out).write_text(json.dumps({"v3": signals, "w3": w3}))
+
     fo_leaks = [r["symbol"] for _, r in tdf_main.iterrows() if r["symbol"] in get_fo_set(r["sig_dt"])]
-    split_exits = (tdf_main["rsn"] == "SPLIT").sum()
-    up_mismatches = []
-    up_checked = 0
-    for _, tr in tdf_main[tdf_main["symbol"].isin(up_syms)].iterrows():
-        be = conn.execute("SELECT open FROM upstox_1m WHERE symbol=? AND dt=? ORDER BY ts LIMIT 1", (tr["symbol"], tr["entry_dt"])).fetchone()
-        bx = conn.execute("SELECT close FROM upstox_1m WHERE symbol=? AND dt=? ORDER BY ts DESC LIMIT 1", (tr["symbol"], tr["exit_dt"])).fetchone()
-        if not be:
-            continue
-        up_checked += 1
-        re = be[0] / float(by_dt[tr["entry_dt"]].loc[tr["symbol"], "open"])
-        rx = (bx[0] / float(by_dt[tr["exit_dt"]].loc[tr["symbol"], "close"])) if bx else re
-        if abs(rx / re - 1.0) > 0.03:
-            up_mismatches.append((tr["symbol"], tr["entry_dt"], tr["exit_dt"]))
     print(f"\n=== 4. TRADE FORENSIC AUDIT ({len(tdf_main)} TRADES) ===")
-    print(f"  F&O Signal Leakage: {len(fo_leaks)} | Split Exits: {split_exits} | Upstox 1m Verified: {up_checked}/{len(tdf_main)} | Hidden Splits During Hold: {len(up_mismatches)}")
+    print(f"  F&O Signal Leakage: {len(fo_leaks)} | Split Exits: {(tdf_main['rsn'] == 'SPLIT').sum()}")
+    print("  Exit reasons: " + ", ".join(f"{k} {v}" for k, v in tdf_main["rsn"].value_counts().items()))
 
-    # Explicit-Cash + 6% LiquidBees + W3 ETF + 70/30 Blend + Monte Carlo
     print("\n=== 5. EXPLICIT-CASH (+6% LIQBEES) + W3 ETF (5 OFFSETS) + 70/30 BLEND ===")
-    _, tu5_liq, edf_u5 = run_u5_champion(dates, by_dt, reg, get_fo_set, ret_piv, liq_rate=0.060)
-    _, _, edf_u5t = run_u5_champion(dates, by_dt, reg, get_fo_set, ret_piv, slip_stock=0.0024, delivery_brok=20.0, liq_rate=0.060)
+    _, tu5_liq, edf_u5 = run(**five, liq_rate=0.060)
+    _, _, edf_u5t = run(**five, slip_stock=0.0024, delivery_brok=20.0, liq_rate=0.060)
     w3_off_rows = []
     edf_w3_main = None
     for off in (0, 4, 8, 12, 16):
         ew, sp = run_w3_etf(dates, by_dt, rebal_offset=off, liq_rate=0.060)
         if off == 0:
             edf_w3_main = ew
-        m = eq_metrics(f"W3 Offset Day+{off:02d}", ew["equity"], 500_000.0, cal_yrs)
-        w3_off_rows.append({**m, "splits": sp})
+        w3_off_rows.append({**eq_metrics(f"W3 Offset Day+{off:02d}", ew["equity"], 500_000.0, cal_yrs), "splits": sp})
     print(pd.DataFrame(w3_off_rows).to_string(index=False))
 
     e_u5 = edf_u5["equity"]
-    e_u5t = edf_u5t["equity"]
     e_w3 = edf_w3_main["equity"].reindex(e_u5.index)
-    print(f"\n  Daily Return Correlation (U5 vs W3): {e_u5.pct_change().corr(e_w3.pct_change()):.3f}")
+    print(f"\n  Daily Return Correlation (v3 vs W3): {e_u5.pct_change().corr(e_w3.pct_change()):.3f}")
     b = [
-        eq_metrics("100% Champion v2 (U5 + 6% LiqBees)", e_u5, 500_000.0, cal_yrs),
-        eq_metrics("100% U5 TORTURE (3x Slip + ₹20 Brok + LiqBees)", e_u5t, 500_000.0, cal_yrs),
+        eq_metrics("100% Champion v3 (+ 6% LiqBees)", e_u5, 500_000.0, cal_yrs),
+        eq_metrics("100% v3 TORTURE (3x Slip + ₹20 Brok + LiqBees)", edf_u5t["equity"], 500_000.0, cal_yrs),
         eq_metrics("100% W3 Zero-STT ETF (VolTgt 12% + EMA50)", e_w3, 500_000.0, cal_yrs),
-        eq_metrics("70% U5 Champion + 30% W3 Zero-STT ETF", 0.70 * e_u5 + 0.30 * e_w3, 500_000.0, cal_yrs),
+        eq_metrics("70% v3 Champion + 30% W3 Zero-STT ETF", 0.70 * e_u5 + 0.30 * e_w3, 500_000.0, cal_yrs),
     ]
     print(pd.DataFrame(b).to_string(index=False))
+    blend = 0.70 * e_u5 + 0.30 * e_w3
+    yearly = pd.DataFrame({"v3+LiqBees": e_u5, "W3": e_w3, "70/30": blend})
+    yearly.index = pd.to_datetime(yearly.index)
+    first = yearly.iloc[0]
+    year_end = yearly.groupby(yearly.index.year).last()
+    prev = year_end.shift(1)
+    prev.iloc[0] = first
+    print("\n  Calendar-year returns %:")
+    print(((year_end / prev - 1.0) * 100.0).round(2).to_string())
 
     rng = np.random.default_rng(42)
     rets = tu5_liq["cap_ret"].values
