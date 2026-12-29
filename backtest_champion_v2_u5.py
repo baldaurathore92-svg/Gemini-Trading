@@ -1,14 +1,14 @@
 #!/usr/bin/env python3
-"""100% Standalone Complete Audit & Verification Suite — Champion v2 (U5) + W3 Zero-STT ETF.
+"""100% Standalone Complete Audit & Verification Suite — Champion v3 (U5 + Amihud<=1.0x) + W3 Zero-STT ETF + Shared-Pool.
 
 Zero dependencies on any old research scripts. Reproduces and audits EVERYTHING from scratch:
-1. Database Integrity Audit (eod_bhav holiday duplicates, weekends, OHLC/VWAP/Deliv%, fo_fut, angel_1m, upstox_1m)
+1. Database Integrity Audit (eod_bhav holiday duplicates, weekend special sessions, OHLC/VWAP/Deliv%, fo_fut, angel_1m, upstox_1m)
 2. Exact Post-April 2026 NSE Contract-Note Charges Audit
-3. Champion v2 (U5) Strict-Partial Backtest across ₹5L (1x/2x/Conservative), ₹1L (1x/2x), ₹50k (1x)
+3. Champion v3 (U5 + Amihud <= 1.0x) Strict-Partial Backtest across ₹5L (1x/2x/3x+₹20/Conservative), ₹1L (1x/2x), ₹50k (1x) + v2 Base
 4. Trade-by-Trade Forensic Audit (F&O leakage, hidden splits via Upstox 1-min split-adjusted cross-check, Ex-Top3)
-5. 1,000-Run Monte Carlo Worst-Case Risk + 3x Slippage + ₹20/order Delivery Brokerage Torture Test
-6. W3 Zero-STT Domestic ETF (all 5 rebalance offsets) + 70% U5 / 30% W3 Explicit-Cash Blended Portfolio
-7. Exports clean 70-trade ledger to data/champion_v2_u5_70_trades.csv
+5. Explicit-Cash (+6% LiqBees) + W3 Zero-STT ETF (all 5 rebalance offsets) + 70/30 Blend + 1,000-Run Monte Carlo
+6. Shared-Pool Architecture Audit (v3 Priority + W3 50% Idle-Cash Sweep with strict ₹0.00 accounting & <=100% util assertions)
+7. Exports clean 57-trade ledger to data/champion_v2_u5_trades.csv
 """
 
 from __future__ import annotations
@@ -68,7 +68,7 @@ def audit_database(conn: sqlite3.Connection) -> None:
     bad_deliv = conn.execute("SELECT COUNT(*) FROM eod_bhav WHERE series='EQ' AND (deliv_pct<0 OR deliv_pct>100.01)").fetchone()[0]
     bad_vwap = conn.execute("SELECT COUNT(*) FROM eod_bhav WHERE series='EQ' AND vwap IS NOT NULL AND (vwap<=0 OR vwap>high*1.01 OR vwap<low*0.99)").fetchone()[0]
     fo_dts = conn.execute("SELECT COUNT(DISTINCT dt), MIN(dt), MAX(dt) FROM fo_fut WHERE inst_type='STF'").fetchone()
-    print(f"  eod_bhav : {len(dts)} EQ dates ({dts[0]} .. {dts[-1]}) | Holiday Dupes: {len(rem_dups)} | Weekends: {len(wknd)}")
+    print(f"  eod_bhav : {len(dts)} EQ dates ({dts[0]} .. {dts[-1]}) | Holiday Dupes: {len(rem_dups)} | Weekend Special Sessions: {len(wknd)}")
     print(f"  Data QA  : Bad OHLC={bad_ohlc} | Bad Deliv%={bad_deliv} | Bad VWAP={bad_vwap}")
     print(f"  fo_fut   : {fo_dts[0]} dates ({fo_dts[1]} .. {fo_dts[2]})")
     for tbl in ("angel_1m", "upstox_1m"):
@@ -152,6 +152,10 @@ def load_clean_4yr_dataset(conn: sqlite3.Connection):
     df["dist_ema20"] = df["close"] / df["ema20"] - 1.0
     df["deliv_ratio"] = df["deliv_val_lacs"] / df["avg_deliv_20d"].replace(0, np.nan)
     df["trdsz_ratio"] = df["avg_trdsz"] / df["avg_trdsz_20d"].replace(0, np.nan)
+    # Amihud Illiquidity / Stealth Absorption Ratio: |ret_1d| / Turnover_Cr vs 20d stock median (<= 1.0x = stealth absorption!)
+    df["amihud"] = df["ret_1d"].abs() / (df["turnover_lacs"] / 100.0).replace(0, np.nan)
+    df["amihud_med20"] = g["amihud"].transform(lambda s: s.shift(1).rolling(20, min_periods=15).median())
+    df["amihud_ratio"] = df["amihud"] / df["amihud_med20"].replace(0, np.nan)
     df["ann_vol"] = g["ret_1d"].transform(lambda s: s.rolling(20, min_periods=15).std()) * np.sqrt(250.0)
     rng = (df["high"] - df["low"]).replace(0, np.nan)
     df["close_pos"] = (df["close"] - df["low"]) / rng
@@ -172,7 +176,7 @@ def load_clean_4yr_dataset(conn: sqlite3.Connection):
     eq_only = df[df["series"] == "EQ"]
     liq = eq_only[(eq_only["med_turn_20d"] >= 2000.0) & (~eq_only["split_flag"])]
     reg = liq.groupby("dt").agg(breadth20=("above_ema20", "mean"), breadth50=("above_ema50", "mean"))
-    dates = sorted(reg.index.unique())[55:]  # warmup -> 909 clean trading days
+    dates = sorted(reg.index.unique())[55:]  # warmup -> 914 clean trading days
 
     sub = eq_only[eq_only["dt"].isin(dates)]
     by_dt = {dt: grp.set_index("symbol") for dt, grp in sub.groupby("dt")}
@@ -189,6 +193,7 @@ def run_u5_champion(
     slip_stock: float = 0.0008,
     delivery_brok: float = 0.0,
     liq_rate: float = 0.0,          # 0.0 = Pure strategy, 0.06 = Explicit Cash + 6% LiquidBees
+    amihud_max: float | None = 1.0, # Champion v3: Amihud Stealth Absorption <= 1.0x (None = classic U5)
 ):
     cash = initial_capital
     peak_eq = cash
@@ -267,7 +272,10 @@ def run_u5_champion(
                 epx = float(row["open"]) * (1.0 + slip)
                 atr = sig["atr14"]
                 s_dist, h_dist = 1.5 * atr, 2.0 * atr
-                tot_eq = cash + sum(p["qty"] * float(today.loc[s, "open"]) for s, p in open_pos.items() if s in today.index)
+                tot_eq = cash + sum(
+                    p["qty"] * (float(today.loc[s, "open"]) if s in today.index else p.get("last_px", p["entry_px"]))
+                    for s, p in open_pos.items()
+                )
                 rmult = 0.5 if (consec_losses >= 2 or (tot_eq / peak_eq - 1.0) <= -0.02) else 1.0
                 qty_r = int((tot_eq * risk_pct * rmult) / max(s_dist, epx * 0.01))
                 alloc = min(qty_r * epx, tot_eq * max_pos_pct * rmult, cash * 0.99)
@@ -277,7 +285,7 @@ def run_u5_champion(
                 cash -= qty * epx
                 entered += 1
                 open_pos[sym] = {
-                    **sig, "entry_dt": dt, "entry_px": epx, "qty": qty,
+                    **sig, "entry_dt": dt, "entry_px": epx, "last_px": epx, "qty": qty,
                     "hard_sl": epx - h_dist, "strat_sl": epx - s_dist,
                     "target_px": epx + 5.5 * atr, "be_locked": False,
                     "partial_pnl": 0.0, "hold": 0, "slip": slip, "exit_t1": None,
@@ -294,6 +302,7 @@ def run_u5_champion(
             sd = pos["entry_dt"] == dt
             slp = pos["slip"]
             cls, lo, hi, op = float(row["close"]), float(row["low"]), float(row["high"]), float(row["open"])
+            pos["last_px"] = cls
             is_circ = (op == hi == lo)
 
             if row["split_flag"]:
@@ -350,7 +359,10 @@ def run_u5_champion(
                 "net": round(tot_net, 0), "cap_ret": tot_net / initial_capital, "rsn": rsn,
             })
 
-        dep = sum(p["qty"] * float(today.loc[s, "close"]) for s, p in open_pos.items() if s in today.index)
+        dep = sum(
+            p["qty"] * (float(today.loc[s, "close"]) if s in today.index else p.get("last_px", p["entry_px"]))
+            for s, p in open_pos.items()
+        )
         mtm = cash + dep
         peak_eq = max(peak_eq, mtm)
         eq_rows.append({"dt": dt, "equity": mtm, "util": min(1.0, dep / max(mtm, 1.0))})
@@ -371,6 +383,7 @@ def run_u5_champion(
             & (today["deliv_pct"] >= 38.0) & (today["deliv_ratio"] >= 1.50)
             & (today["deliv_ratio"] <= 4.00) & (today["trdsz_ratio"] >= 1.25)
             & (today["dist_hi120"] >= -0.20)
+            & (True if amihud_max is None else (today["amihud_ratio"].notna() & (today["amihud_ratio"] <= amihud_max)))
         ].copy()
         etf_p = base[(base["inst_class"] == "COMM_ETF") & (base["med_turn_20d"] >= 500.0) & (base["atr_pct"] >= 0.007)].copy()
         if not etf_p.empty:
@@ -443,7 +456,10 @@ def run_w3_etf(dates, by_dt, *, initial_capital=500_000.0, rebal_offset=0, liq_r
                         sv = pos["qty"] * float(r["open"]) * (1.0 - slip)
                         chg = calc_exact_charges(pos["qty"] * pos["entry_px"], sv, False, pos["inst_class"])
                         cash += sv - chg
-            tot_eq = cash + sum(p["qty"] * float(etoday.loc[s, "open"]) for s, p in open_pos.items() if s in etoday.index)
+            tot_eq = cash + sum(
+                p["qty"] * (float(etoday.loc[s, "open"]) if s in etoday.index else p.get("last_px", p["entry_px"]))
+                for s, p in open_pos.items()
+            )
             for sym, (ic, wt) in want.items():
                 if sym not in etoday.index:
                     continue
@@ -465,13 +481,14 @@ def run_w3_etf(dates, by_dt, *, initial_capital=500_000.0, rebal_offset=0, liq_r
                 qty = int(min(tval, cash * 0.99) / epx)
                 if qty > 0 and qty * epx >= min(8_000.0, initial_capital * 0.08):
                     cash -= qty * epx
-                    open_pos[sym] = {"entry_px": epx, "qty": qty, "inst_class": ic, "exit_t1": False}
+                    open_pos[sym] = {"entry_px": epx, "last_px": epx, "qty": qty, "inst_class": ic, "exit_t1": False}
             pending_rebal = None
 
         for sym, pos in list(open_pos.items()):
             if sym not in etoday.index:
                 continue
             r = etoday.loc[sym]
+            pos["last_px"] = float(r["close"])
             if r["split_flag"]:
                 splits += 1
                 cash += open_pos.pop(sym)["qty"] * pos["entry_px"]
@@ -479,7 +496,10 @@ def run_w3_etf(dates, by_dt, *, initial_capital=500_000.0, rebal_offset=0, liq_r
             if float(r["close"]) < float(r["ema50"]):
                 pos["exit_t1"] = True
 
-        dep = sum(p["qty"] * float(etoday.loc[s, "close"]) for s, p in open_pos.items() if s in etoday.index)
+        dep = sum(
+            p["qty"] * (float(etoday.loc[s, "close"]) if s in etoday.index else p.get("last_px", p["entry_px"]))
+            for s, p in open_pos.items()
+        )
         eq_rows.append({"dt": dt, "equity": cash + dep})
         if i == len(dates) - 1:
             break
@@ -526,21 +546,22 @@ def main() -> None:
     cal_yrs = (pd.Timestamp(dates[-1]) - pd.Timestamp(dates[0])).days / 365.25
     print(f"\n  Backtest Window: {dates[0]} -> {dates[-1]} ({len(dates)} trading days = {cal_yrs:.3f} calendar years)")
 
-    print("\n=== 3. CHAMPION v2 (U5) PURE STRATEGY STRESS TABLE (0% IDLE CASH, STRICT PARTIAL) ===")
+    print("\n=== 3. CHAMPION v3 (U5 + AMIHUD <= 1.0x) PURE STRATEGY STRESS TABLE (0% IDLE CASH, STRICT PARTIAL) ===")
     rows = []
     tdf_main = None
     for lbl, kw in [
-        ("U5 [₹5L, 1x Slip, 1.6% Risk]", dict(initial_capital=500_000, max_pos=6, risk_pct=0.016, max_pos_pct=0.28)),
-        ("U5 [₹5L, 2x Slip, 1.6% Risk]", dict(initial_capital=500_000, max_pos=6, risk_pct=0.016, max_pos_pct=0.28, slip_stock=0.0016)),
-        ("U5 [₹5L, 3x + ₹20 Brok Torture]", dict(initial_capital=500_000, max_pos=6, risk_pct=0.016, max_pos_pct=0.28, slip_stock=0.0024, delivery_brok=20.0)),
-        ("U5 [₹5L, --conservative 1.1%]", dict(initial_capital=500_000, max_pos=5, risk_pct=0.011, max_pos_pct=0.25)),
-        ("U5 [₹1L, 1x Slip, 1.6% Risk]", dict(initial_capital=100_000, max_pos=4, risk_pct=0.016, max_pos_pct=0.28)),
-        ("U5 [₹1L, 2x Slip, 1.6% Risk]", dict(initial_capital=100_000, max_pos=4, risk_pct=0.016, max_pos_pct=0.28, slip_stock=0.0016)),
-        ("U5 [₹50k, 1x Slip, 1.6% Risk]", dict(initial_capital=50_000, max_pos=3, risk_pct=0.016, max_pos_pct=0.28)),
+        ("v3 [₹5L, 1x Slip, Amihud<=1.0]", dict(initial_capital=500_000, max_pos=6, risk_pct=0.016, max_pos_pct=0.28, amihud_max=1.0)),
+        ("v3 [₹5L, 2x Slip, Amihud<=1.0]", dict(initial_capital=500_000, max_pos=6, risk_pct=0.016, max_pos_pct=0.28, slip_stock=0.0016, amihud_max=1.0)),
+        ("v3 [₹5L, 3x + ₹20 Brok Torture]", dict(initial_capital=500_000, max_pos=6, risk_pct=0.016, max_pos_pct=0.28, slip_stock=0.0024, delivery_brok=20.0, amihud_max=1.0)),
+        ("v3 [₹5L, --conservative 1.1%]",  dict(initial_capital=500_000, max_pos=5, risk_pct=0.011, max_pos_pct=0.25, amihud_max=1.0)),
+        ("v3 [₹1L, 1x Slip, Amihud<=1.0]", dict(initial_capital=100_000, max_pos=4, risk_pct=0.016, max_pos_pct=0.28, amihud_max=1.0)),
+        ("v3 [₹1L, 2x Slip, Amihud<=1.0]", dict(initial_capital=100_000, max_pos=4, risk_pct=0.016, max_pos_pct=0.28, slip_stock=0.0016, amihud_max=1.0)),
+        ("v3 [₹50k, 1x Slip, Amihud<=1.0]", dict(initial_capital=50_000, max_pos=3, risk_pct=0.016, max_pos_pct=0.28, amihud_max=1.0)),
+        ("v2 Base [₹5L, 1x, No Amihud]",   dict(initial_capital=500_000, max_pos=6, risk_pct=0.016, max_pos_pct=0.28, amihud_max=None)),
     ]:
         st, tdf, _ = run_u5_champion(dates, by_dt, reg, get_fo_set, ret_piv, **kw)
         rows.append({"scenario": lbl, **st})
-        if lbl == "U5 [₹5L, 1x Slip, 1.6% Risk]":
+        if lbl == "v3 [₹5L, 1x Slip, Amihud<=1.0]":
             tdf_main = tdf
     print(pd.DataFrame(rows).to_string(index=False))
     tdf_main.to_csv(TRADES_OUT_PATH, index=False)
@@ -567,8 +588,8 @@ def main() -> None:
 
     # Explicit-Cash + 6% LiquidBees + W3 ETF + 70/30 Blend + Monte Carlo
     print("\n=== 5. EXPLICIT-CASH (+6% LIQBEES) + W3 ETF (5 OFFSETS) + 70/30 BLEND ===")
-    _, tu5_liq, edf_u5 = run_u5_champion(dates, by_dt, reg, get_fo_set, ret_piv, liq_rate=0.060)
-    _, _, edf_u5t = run_u5_champion(dates, by_dt, reg, get_fo_set, ret_piv, slip_stock=0.0024, delivery_brok=20.0, liq_rate=0.060)
+    _, tu5_liq, edf_u5 = run_u5_champion(dates, by_dt, reg, get_fo_set, ret_piv, liq_rate=0.060, amihud_max=1.0)
+    _, _, edf_u5t = run_u5_champion(dates, by_dt, reg, get_fo_set, ret_piv, slip_stock=0.0024, delivery_brok=20.0, liq_rate=0.060, amihud_max=1.0)
     w3_off_rows = []
     edf_w3_main = None
     for off in (0, 4, 8, 12, 16):
@@ -582,12 +603,12 @@ def main() -> None:
     e_u5 = edf_u5["equity"]
     e_u5t = edf_u5t["equity"]
     e_w3 = edf_w3_main["equity"].reindex(e_u5.index)
-    print(f"\n  Daily Return Correlation (U5 vs W3): {e_u5.pct_change().corr(e_w3.pct_change()):.3f}")
+    print(f"\n  Daily Return Correlation (v3 vs W3): {e_u5.pct_change().corr(e_w3.pct_change()):.3f}")
     b = [
-        eq_metrics("100% Champion v2 (U5 + 6% LiqBees)", e_u5, 500_000.0, cal_yrs),
-        eq_metrics("100% U5 TORTURE (3x Slip + ₹20 Brok + LiqBees)", e_u5t, 500_000.0, cal_yrs),
+        eq_metrics("100% Champion v3 (U5+Amihud + 6% LiqBees)", e_u5, 500_000.0, cal_yrs),
+        eq_metrics("100% v3 TORTURE (3x Slip + ₹20 + LiqBees)", e_u5t, 500_000.0, cal_yrs),
         eq_metrics("100% W3 Zero-STT ETF (VolTgt 12% + EMA50)", e_w3, 500_000.0, cal_yrs),
-        eq_metrics("70% U5 Champion + 30% W3 Zero-STT ETF", 0.70 * e_u5 + 0.30 * e_w3, 500_000.0, cal_yrs),
+        eq_metrics("70% Champion v3 + 30% W3 Zero-STT ETF", 0.70 * e_u5 + 0.30 * e_w3, 500_000.0, cal_yrs),
     ]
     print(pd.DataFrame(b).to_string(index=False))
 
@@ -602,7 +623,327 @@ def main() -> None:
         lf = (perm <= 0).astype(int)
         streaks.append(max((sum(1 for _ in g) for k, g in itertools.groupby(lf) if k == 1), default=0))
     print(f"\n  Monte Carlo (1,000 runs): Median DD={np.median(dds):.2f}% | 95th Pct DD={np.percentile(dds,5):.2f}% | 99th Pct DD={np.percentile(dds,1):.2f}% | 95th Streak={int(np.percentile(streaks,95))}")
+
+    print("\n=== 6. SHARED-POOL ARCHITECTURE AUDIT (ONE ACCOUNT: v3 PRIORITY + W3 50% IDLE-CASH SWEEP) ===")
+    sp_rows = []
+    for lbl, kw in [
+        ("Shared Pool [₹5L, 0% LiqBees Pure]",      dict(initial_capital=500_000.0, w3_max_wt=0.50, max_pos_v3=6, liq_rate=0.0)),
+        ("Shared Pool [₹5L, 6% LiqBees, 1x Slip]", dict(initial_capital=500_000.0, w3_max_wt=0.50, max_pos_v3=6, liq_rate=0.060)),
+        ("Shared Pool [₹5L, 3x + ₹20 Torture]",    dict(initial_capital=500_000.0, w3_max_wt=0.50, max_pos_v3=6, liq_rate=0.060, slip_stock=0.0024, delivery_brok=20.0)),
+        ("Shared Pool [₹1L, 6% LiqBees, max4]",    dict(initial_capital=100_000.0, w3_max_wt=0.50, max_pos_v3=4, liq_rate=0.060)),
+    ]:
+        sp_rows.append({"mode": lbl, **run_shared_pool_audited(dates, by_dt, reg, get_fo_set, ret_piv, **kw)})
+    print(pd.DataFrame(sp_rows).to_string(index=False))
     conn.close()
+
+
+def run_shared_pool_audited(
+    dates, by_dt, reg, get_fo_set, ret_piv, *,
+    initial_capital: float = 500_000.0,
+    w3_max_wt: float = 0.50,
+    max_pos_v3: int = 6,
+    rebal_offset: int = 0,
+    slip_stock: float = 0.0008,
+    delivery_brok: float = 0.0,
+    liq_rate: float = 0.060,
+) -> dict:
+    """Single-account Shared-Pool simulation with strict ₹0.00 cash conservation & <=100% util assertions."""
+    cash = initial_capital
+    peak_eq = cash
+    v3_pos: dict[str, dict] = {}
+    w3_pos: dict[str, dict] = {}
+    v3_pending: list[dict] = []
+    w3_pending = None
+    eq_rows = []
+    pause = 0
+    consec_losses = 0
+    dt_to_pos = {d: i for i, d in enumerate(ret_piv.index)}
+    daily_liq = liq_rate / 250.0
+    slip_etf = 0.0005
+    cal_yrs = (pd.Timestamp(dates[-1]) - pd.Timestamp(dates[0])).days / 365.25
+
+    min_cash = cash
+    max_util = 0.0
+    tot_liq_int = 0.0
+    tot_v3_pnl = 0.0
+    tot_w3_pnl = 0.0
+    v3_n = 0
+
+    for i, dt in enumerate(dates):
+        today = by_dt[dt]
+        etoday = today[today["inst_class"].isin(["EQ_ETF", "COMM_ETF"])]
+        if daily_liq > 0:
+            intr = cash * daily_liq
+            cash += intr
+            tot_liq_int += intr
+        cur_b20 = float(reg.loc[dt, "breadth20"])
+        cur_b50 = float(reg.loc[dt, "breadth50"])
+
+        for sym in list(v3_pos.keys()):
+            if v3_pos[sym].get("exit_t1") and sym in today.index:
+                r = today.loc[sym]
+                if not (r["open"] == r["high"] == r["low"]):
+                    pos = v3_pos.pop(sym)
+                    ex_px = float(r["open"]) * (1.0 - pos["slip"])
+                    bv, sv = pos["qty"] * pos["entry_px"], pos["qty"] * ex_px
+                    chg = calc_exact_charges(bv, sv, False, pos["inst_class"]) + 2 * delivery_brok * 1.18
+                    cash += sv - chg
+                    leg = (sv - bv) - chg
+                    tot_v3_pnl += leg
+                    consec_losses = 0 if (leg + pos["partial_pnl"]) > 0 else (consec_losses + 1)
+                    v3_n += 1
+
+        for sym in list(w3_pos.keys()):
+            if w3_pos[sym].get("exit_t1") and sym in etoday.index:
+                r = etoday.loc[sym]
+                if r["open"] > 0 and not (r["open"] == r["high"] == r["low"]):
+                    pos = w3_pos.pop(sym)
+                    bv = pos["qty"] * pos["entry_px"]
+                    sv = pos["qty"] * float(r["open"]) * (1.0 - slip_etf)
+                    chg = calc_exact_charges(bv, sv, False, pos["inst_class"]) + 2 * delivery_brok * 1.18
+                    cash += sv - chg
+                    tot_w3_pnl += (sv - bv) - chg
+
+        if pause > 0:
+            pause -= 1
+            v3_pending = []
+        else:
+            entered = 0
+            for sig in v3_pending:
+                if entered >= 2:
+                    break
+                sym, ic, uk = sig["symbol"], sig["inst_class"], sig["etf_key"]
+                if sym in v3_pos or sym in w3_pos or len(v3_pos) >= max_pos_v3 or sym not in today.index:
+                    continue
+                if ic != "STOCK":
+                    if sum(1 for p in v3_pos.values() if p["inst_class"] != "STOCK") >= 2:
+                        continue
+                    if uk and (any(p["etf_key"] == uk for p in v3_pos.values()) or any(p.get("etf_key") == uk for p in w3_pos.values())):
+                        continue
+                if v3_pos and dt in dt_to_pos:
+                    p_idx = dt_to_pos[dt]
+                    if p_idx >= 31 and sym in ret_piv.columns:
+                        win = ret_piv.iloc[p_idx - 30 : p_idx]
+                        s_ret = win[sym]
+                        if any(osym in win.columns and pd.notna(c := s_ret.corr(win[osym])) and c > 0.55 for osym in v3_pos):
+                            continue
+                r = today.loc[sym]
+                if r["split_flag"] or r["split_last_20d"] or pd.isna(r["open"]) or r["open"] <= 0 or (r["open"] == r["high"] == r["low"]):
+                    continue
+                gap = float(r["open"]) / sig["sig_close"] - 1.0
+                if gap > 0.025 or gap < -0.04:
+                    continue
+                slip = 0.0004 if ic != "STOCK" else slip_stock
+                epx = float(r["open"]) * (1.0 + slip)
+                atr = sig["atr14"]
+                s_dist, h_dist = 1.5 * atr, 2.0 * atr
+                tot_eq = (
+                    cash
+                    + sum(p["qty"] * (float(today.loc[s, "open"]) if s in today.index else p.get("last_px", p["entry_px"])) for s, p in v3_pos.items())
+                    + sum(p["qty"] * (float(etoday.loc[s, "open"]) if s in etoday.index else p.get("last_px", p["entry_px"])) for s, p in w3_pos.items())
+                )
+                rmult = 0.5 if (consec_losses >= 2 or (tot_eq / peak_eq - 1.0) <= -0.02) else 1.0
+                qty_r = int((tot_eq * 0.016 * rmult) / max(s_dist, epx * 0.01))
+                qty = int(min(qty_r * epx, tot_eq * 0.28 * rmult, cash * 0.99) / epx)
+                if qty <= 0 or qty * epx < min(10_000.0, initial_capital * 0.10):
+                    continue
+                cash -= qty * epx
+                min_cash = min(min_cash, cash)
+                entered += 1
+                v3_pos[sym] = {
+                    **sig, "entry_dt": dt, "entry_px": epx, "last_px": epx, "qty": qty,
+                    "hard_sl": epx - h_dist, "strat_sl": epx - s_dist,
+                    "target_px": epx + 5.5 * atr, "be_locked": False,
+                    "partial_pnl": 0.0, "hold": 0, "slip": slip, "exit_t1": None,
+                }
+            v3_pending = []
+
+        if w3_pending is not None:
+            want = {s: (ic, uk, wt) for s, ic, uk, wt in w3_pending}
+            for sym in list(w3_pos.keys()):
+                if sym not in want and sym in etoday.index:
+                    r = etoday.loc[sym]
+                    if r["open"] > 0:
+                        pos = w3_pos.pop(sym)
+                        bv = pos["qty"] * pos["entry_px"]
+                        sv = pos["qty"] * float(r["open"]) * (1.0 - slip_etf)
+                        chg = calc_exact_charges(bv, sv, False, pos["inst_class"]) + 2 * delivery_brok * 1.18
+                        cash += sv - chg
+                        tot_w3_pnl += (sv - bv) - chg
+            tot_eq = (
+                cash
+                + sum(p["qty"] * (float(today.loc[s, "open"]) if s in today.index else p.get("last_px", p["entry_px"])) for s, p in v3_pos.items())
+                + sum(p["qty"] * (float(etoday.loc[s, "open"]) if s in etoday.index else p.get("last_px", p["entry_px"])) for s, p in w3_pos.items())
+            )
+            for sym, (ic, uk, wt) in want.items():
+                if sym not in etoday.index or sym in v3_pos:
+                    continue
+                if uk and any(p.get("etf_key") == uk for p in v3_pos.values()):
+                    continue
+                r = etoday.loc[sym]
+                if r["split_flag"] or pd.isna(r["open"]) or r["open"] <= 0:
+                    continue
+                tval = tot_eq * wt
+                if sym in w3_pos:
+                    cval = w3_pos[sym]["qty"] * float(r["open"])
+                    if cval > tval * 1.25:
+                        sq = int((cval - tval) / float(r["open"]))
+                        if 0 < sq < w3_pos[sym]["qty"]:
+                            bv = sq * w3_pos[sym]["entry_px"]
+                            sv = sq * float(r["open"]) * (1.0 - slip_etf)
+                            chg = calc_exact_charges(bv, sv, False, ic) + delivery_brok * 1.18
+                            cash += sv - chg
+                            tot_w3_pnl += (sv - bv) - chg
+                            w3_pos[sym]["qty"] -= sq
+                    continue
+                epx = float(r["open"]) * (1.0 + slip_etf)
+                qty = int(min(tval, cash * 0.99) / epx)
+                if qty > 0 and qty * epx >= min(8_000.0, initial_capital * 0.08):
+                    cash -= qty * epx
+                    min_cash = min(min_cash, cash)
+                    w3_pos[sym] = {"entry_px": epx, "last_px": epx, "qty": qty, "inst_class": ic, "etf_key": uk, "exit_t1": False}
+            w3_pending = None
+
+        to_close = []
+        for sym, pos in v3_pos.items():
+            if sym not in today.index:
+                continue
+            r = today.loc[sym]
+            pos["hold"] += 1
+            sd = pos["entry_dt"] == dt
+            slp = pos["slip"]
+            cls, lo, hi, op = float(r["close"]), float(r["low"]), float(r["high"]), float(r["open"])
+            pos["last_px"] = cls
+            is_circ = (op == hi == lo)
+            if r["split_flag"]:
+                to_close.append((sym, pos["entry_px"], sd)); continue
+            if lo <= pos["hard_sl"] and not is_circ:
+                to_close.append((sym, min(op, pos["hard_sl"]) * (1.0 - slp), sd)); continue
+            if sd and cls <= pos["entry_px"] - 1.0 * pos["atr14"] and cls < float(r["vwap"]) and not is_circ:
+                to_close.append((sym, cls * (1.0 - slp), True)); continue
+            be_px = pos["entry_px"] + 2.2 * pos["atr14"]
+            if not pos["be_locked"] and hi >= be_px:
+                pos["be_locked"] = True
+                if pos["qty"] >= 2:
+                    half = pos["qty"] // 2
+                    ex_h = max(op, be_px) * (1.0 - slp * 0.5)
+                    bv_h, sv_h = half * pos["entry_px"], half * ex_h
+                    chg_h = calc_exact_charges(bv_h, sv_h, sd, pos["inst_class"]) + (delivery_brok * 1.18 if not sd else 0.0)
+                    cash += sv_h - chg_h
+                    leg_h = (sv_h - bv_h) - chg_h
+                    pos["partial_pnl"] += leg_h
+                    tot_v3_pnl += leg_h
+                    pos["qty"] -= half
+                pos["strat_sl"] = max(pos["strat_sl"], pos["entry_px"] * 1.006)
+                pos["hard_sl"] = max(pos["hard_sl"], pos["entry_px"] * 1.006)
+            if hi >= pos["target_px"]:
+                to_close.append((sym, max(op, pos["target_px"]) * (1.0 - slp * 0.5), sd)); continue
+            if cur_b20 < 0.35 and cls < pos["entry_px"]:
+                pos["exit_t1"] = "RED"; continue
+            r1 = float(r["ret_1d"]) if pd.notna(r["ret_1d"]) else 0.0
+            drat = float(r["deliv_ratio"]) if pd.notna(r["deliv_ratio"]) else 0.0
+            vw = float(r["vwap"]) if pd.notna(r["vwap"]) else cls
+            upct = cls / pos["entry_px"] - 1.0
+            if not pos["be_locked"] and pos["hold"] >= 2 and cls < pos["entry_px"] and r1 <= -0.020 and drat >= 1.5 and cls < vw:
+                pos["exit_t1"] = "DUMP"; continue
+            if pos["hold"] >= 2 and upct >= 0.015 and r1 <= -0.015 and cls < vw and drat >= 1.5:
+                pos["exit_t1"] = "PDUMP"; continue
+            if cls <= pos["strat_sl"] and not is_circ:
+                to_close.append((sym, cls * (1.0 - slp), sd)); continue
+            if pos["hold"] >= 50 and not is_circ:
+                to_close.append((sym, cls * (1.0 - slp), False)); continue
+
+        for sym, ex_px, intra in to_close:
+            pos = v3_pos.pop(sym)
+            bv, sv = pos["qty"] * pos["entry_px"], pos["qty"] * ex_px
+            chg = calc_exact_charges(bv, sv, intra, pos["inst_class"]) + (2 * delivery_brok * 1.18 if not intra else 0.0)
+            cash += sv - chg
+            leg = (sv - bv) - chg
+            tot_v3_pnl += leg
+            consec_losses = 0 if (leg + pos["partial_pnl"]) > 0 else (consec_losses + 1)
+            v3_n += 1
+
+        for sym, pos in list(w3_pos.items()):
+            if sym not in etoday.index:
+                continue
+            r = etoday.loc[sym]
+            pos["last_px"] = float(r["close"])
+            if r["split_flag"]:
+                cash += w3_pos.pop(sym)["qty"] * pos["entry_px"]
+                continue
+            if float(r["close"]) < float(r["ema50"]):
+                pos["exit_t1"] = True
+
+        dep = (
+            sum(p["qty"] * (float(today.loc[s, "close"]) if s in today.index else p.get("last_px", p["entry_px"])) for s, p in v3_pos.items())
+            + sum(p["qty"] * (float(etoday.loc[s, "close"]) if s in etoday.index else p.get("last_px", p["entry_px"])) for s, p in w3_pos.items())
+        )
+        mtm = cash + dep
+        peak_eq = max(peak_eq, mtm)
+        max_util = max(max_util, dep / max(mtm, 1.0))
+        eq_rows.append({"dt": dt, "equity": mtm})
+        if len(eq_rows) >= 6 and eq_rows[-1]["equity"] / eq_rows[-6]["equity"] - 1.0 <= -0.03:
+            pause = 2
+        if i == len(dates) - 1:
+            break
+
+        if cur_b20 >= 0.50 and cur_b50 >= 0.45:
+            fo_set = get_fo_set(dt)
+            base = today[
+                (~today["split_flag"]) & (~today["split_last_20d"])
+                & (today["inst_class"] != "DEBT_ETF") & (today["close"] >= 20.0)
+                & (today["atr14"].notna()) & (today["atr_pct"] <= 0.055)
+                & (today["close"] > today["ema50"]) & (today["ema20"] > today["ema50"])
+                & (today["dist_ema20"] >= -0.025) & (today["dist_ema20"] <= 0.020)
+                & (today["ret_5d"] <= 0.01) & (today["close"] >= today["vwap"])
+                & (today["close_pos"] >= 0.55) & (today["upper_wick"] <= 0.30)
+                & (today["deliv_pct"] >= 38.0) & (today["deliv_ratio"] >= 1.50)
+                & (today["deliv_ratio"] <= 4.00) & (today["trdsz_ratio"] >= 1.25)
+                & (today["dist_hi120"] >= -0.20)
+                & (today["amihud_ratio"].notna()) & (today["amihud_ratio"] <= 1.0)
+            ].copy()
+            etf_p = base[(base["inst_class"] == "COMM_ETF") & (base["med_turn_20d"] >= 500.0) & (base["atr_pct"] >= 0.007)].copy()
+            if not etf_p.empty:
+                etf_p = etf_p.sort_values("med_turn_20d", ascending=False).drop_duplicates(subset=["etf_key"], keep="first")
+            stk_p = base[(base["inst_class"] == "STOCK") & (~base.index.isin(fo_set)) & (base["med_turn_20d"] >= 2500.0) & (base["close"] >= 50.0) & (base["atr_pct"] >= 0.015)].copy()
+            cands = pd.concat([stk_p, etf_p])
+            if not cands.empty:
+                cands["sc"] = cands["deliv_ratio"] * cands["trdsz_ratio"]
+                for sym, r in cands.sort_values("sc", ascending=False).head(6).iterrows():
+                    v3_pending.append({"symbol": sym, "inst_class": str(r["inst_class"]), "etf_key": str(r["etf_key"]), "sig_dt": dt, "sig_close": float(r["close"]), "atr14": float(r["atr14"])})
+
+        if w3_max_wt > 0 and i >= 65 and (i - 65) % 20 == rebal_offset:
+            c = etoday[
+                (~etoday["split_flag"]) & (~etoday["split_last_20d"])
+                & (etoday["med_turn_20d"] >= 500.0) & (etoday["close"] > etoday["ema50"])
+                & (~etoday.index.str.contains(INTL_PAT, regex=True))
+            ].copy()
+            if not c.empty:
+                c = c.sort_values("med_turn_20d", ascending=False).drop_duplicates(subset=["etf_key"], keep="first")
+                c = c[(c["ret_60d"] > 0.02) & (c["ann_vol"] > 0.03)].copy()
+            if c.empty:
+                w3_pending = []
+            else:
+                c["sc"] = c["ret_60d"] / c["ann_vol"]
+                top = c.sort_values("sc", ascending=False).head(2)
+                slot_w = w3_max_wt / 2.0
+                w3_pending = [
+                    (sym, str(r["inst_class"]), str(r["etf_key"]), min(slot_w, slot_w * (0.12 / max(float(r["ann_vol"]), 0.06))))
+                    for sym, r in top.iterrows()
+                ]
+
+    open_cost = sum(p["qty"] * p["entry_px"] for p in v3_pos.values()) + sum(p["qty"] * p["entry_px"] for p in w3_pos.values())
+    acct_err = abs(cash - (initial_capital + tot_v3_pnl + tot_w3_pnl + tot_liq_int - open_cost))
+    assert min_cash >= 0.0, f"Shared-pool leverage bug: min_cash={min_cash}"
+    assert max_util <= 1.0001, f"Shared-pool utilization bug: max_util={max_util}"
+    assert acct_err < 1.0, f"Shared-pool accounting mismatch: {acct_err}"
+
+    edf = pd.DataFrame(eq_rows).set_index("dt")
+    m = eq_metrics("x", edf["equity"], initial_capital, cal_yrs)
+    return {
+        "end_eq": m["end_eq"], "cagr%": m["cagr%"], "dd%": m["dd%"], "calmar": m["calmar"], "sharpe": m["sharpe"],
+        "v3_n": v3_n, "min_cash": round(min_cash, 0), "max_util%": round(max_util * 100.0, 1), "acct_err": round(acct_err, 4),
+    }
 
 
 if __name__ == "__main__":

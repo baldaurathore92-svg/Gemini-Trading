@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Production Standalone Scanner for Engine #2: W3 Zero-STT Domestic ETF Dual Momentum.
 
-Strategy (100% Clean 909-Day Audited: 21.2% CAGR, 5/5 Rebalance Offsets Green, Corr 0.061 with U5):
+Strategy (100% Clean 914-Day Audited: 17.51% Siloed CAGR, 5/5 Rebalance Offsets Green,
+Corr 0.048 with Champion v3 | Shared-Pool with v3: 30.71% CAGR, Max DD -3.89%, Sharpe 3.27):
 - Universe: Official NSE Equity & Gold/Silver Commodity ETFs (>= ₹5 Cr 20d Median Turnover).
   * Excludes International/FoF ETFs (MON100, MAFANG, HNGSNGBEES, MASPTOP50, MONQ50, MAHKTECH) & Debt/Liquid ETFs.
   * Deduplicated to #1 most liquid ETF per Underlying Key.
@@ -9,13 +10,16 @@ Strategy (100% Clean 909-Day Audited: 21.2% CAGR, 5/5 Rebalance Offsets Green, C
   * Trend Filter: Close > EMA50 and 60-Day Return > +2%
   * Rank by Risk-Adjusted Momentum: ret_60d / Ann_Vol_20d -> Top 2 ETFs
 - Volatility Targeting (12% Annualized Vol Target):
-  * Each slot weight = min(48%, 48% * (12% / max(Ann_Vol_20d, 6%)))
+  * Siloed mode (default): each slot max 48% (96% total)
+  * Shared-Pool mode (--shared-pool): each slot max 25% (50% total), capped by --free-cash * 0.99,
+    and automatically skips any ETF/metal already held in Champion v3 (--v3-open).
   * Remainder automatically stays safe in LIQUIDBEES / LIQUIDCASE!
 - Daily Trend-Break Exit (Run daily or pass --open):
-  * If any held ETF closes below EMA50 -> Exit next morning at 09:30 AM (T+1 Open).
+  * If any held ETF closes below EMA50 (and NOT on Corporate Action Ex-Date) -> Exit next morning at 09:30 AM.
 
 Usage:
   python3 etf_w3_monthly_scanner.py --capital 150000
+  python3 etf_w3_monthly_scanner.py --capital 500000 --shared-pool --free-cash 320000 --v3-open GOLDBEES
   python3 etf_w3_monthly_scanner.py --capital 150000 --open PHARMABEES:22.5,GOLDBEES:102
 """
 
@@ -38,20 +42,21 @@ IST = timezone(timedelta(hours=5, minutes=30))
 INTL_PAT = "MON100|MAFANG|HNGSNGBEES|MASPTOP50|MONQ50|MAHKTECH|EBBETF"
 
 
-def _expected_nse_date(now_ist: datetime | None = None) -> date:
+def _expected_nse_date(now_ist: datetime | None = None, holidays: set[str] | None = None) -> date:
     now = now_ist or datetime.now(IST)
+    hols = holidays or set()
     d = now.date()
-    if d.weekday() == 5:
-        return d - timedelta(days=1)
-    if d.weekday() == 6:
-        return d - timedelta(days=2)
-    if now.hour < 16:
-        d = d - timedelta(days=3 if d.weekday() == 0 else 1)
+    if d.weekday() < 5 and now.hour < 16:
+        d = d - timedelta(days=1)
+    for _ in range(15):
+        if d.weekday() < 5 and d.strftime("%Y-%m-%d") not in hols:
+            return d
+        d = d - timedelta(days=1)
     return d
 
 
-def _parse_open(raw: str | None) -> dict[str, float]:
-    out: dict[str, float] = {}
+def _parse_open(raw: str | None) -> dict[str, float | None]:
+    out: dict[str, float | None] = {}
     if not raw:
         return out
     for part in raw.split(","):
@@ -59,7 +64,8 @@ def _parse_open(raw: str | None) -> dict[str, float]:
         if not part:
             continue
         if ":" not in part:
-            raise ValueError(f"Invalid --open item '{part}'. Use SYMBOL:PRICE format, e.g. PHARMABEES:32.5")
+            out[part.upper()] = None
+            continue
         s, p_str = part.split(":", 1)
         try:
             px = float(p_str.strip())
@@ -71,17 +77,29 @@ def _parse_open(raw: str | None) -> dict[str, float]:
     return out
 
 
+def _parse_syms(raw: str | None) -> set[str]:
+    if not raw:
+        return set()
+    return {p.split(":", 1)[0].strip().upper() for p in raw.split(",") if p.strip()}
+
+
 def run_w3_scan(
     capital: float,
     top_k: int = 2,
     vol_target_ann: float = 0.12,
     as_of_dt: str | None = None,
-    open_positions: dict[str, float] | None = None,
+    open_positions: dict[str, float | None] | None = None,
     allow_stale: bool = False,
+    shared_pool: bool = False,
+    free_cash: float | None = None,
+    v3_open_syms: set[str] | None = None,
 ) -> None:
     if capital <= 0:
         raise ValueError("--capital must be greater than 0.")
+    if free_cash is not None and free_cash < 0:
+        raise ValueError("--free-cash must be >= 0.")
     open_positions = open_positions or {}
+    v3_open_syms = v3_open_syms or set()
     if not DB_PATH.exists():
         raise RuntimeError(f"Missing {DB_PATH}. Run daily_scanner_vps.py first to sync NSE data.")
     if not ETF_MASTER_PATH.exists():
@@ -93,14 +111,27 @@ def run_w3_scan(
     etf_type_map = dict(zip(etf_df["Symbol"].str.strip(), etf_df["ETF Underlying"].str.strip().str.upper()))
     etf_key_map = dict(zip(etf_df["Symbol"].str.strip(), etf_df["Underlying Key"].str.strip()))
     valid_etfs = [s for s, t in etf_type_map.items() if t in ("EQUITY", "COMMODITY")]
+    # Also include any user-passed --open ETFs in SQL fetch for health check
+    query_syms = sorted(set(valid_etfs) | set(open_positions.keys()))
 
     conn = sqlite3.connect(str(DB_PATH))
+    has_hol_tbl = conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='nse_holidays'").fetchone()
+    holidays_map = (
+        {r[0]: r[1] for r in conn.execute("SELECT dt, description FROM nse_holidays").fetchall()}
+        if has_hol_tbl else {}
+    )
     latest_dt = as_of_dt or conn.execute("SELECT MAX(dt) FROM eod_bhav").fetchone()[0]
     if not latest_dt:
         conn.close()
         raise RuntimeError("eod_bhav table is empty — run daily_scanner_vps.py first.")
     if as_of_dt is None and not allow_stale:
-        expected_iso = _expected_nse_date().strftime("%Y-%m-%d")
+        now_ist = datetime.now(IST)
+        today_iso = now_ist.date().strftime("%Y-%m-%d")
+        if today_iso in holidays_map and latest_dt < today_iso:
+            conn.close()
+            print(f"🏖️ NSE TRADING HOLIDAY TODAY ({today_iso}: {holidays_map[today_iso]}) — Skipping W3 scan.")
+            return
+        expected_iso = _expected_nse_date(now_ist, set(holidays_map.keys())).strftime("%Y-%m-%d")
         if latest_dt < expected_iso:
             conn.close()
             print(
@@ -121,7 +152,7 @@ def run_w3_scan(
         conn.close()
         raise RuntimeError(f"No NSE Bhavcopy data found on or before {latest_dt}.")
     min_dt = min(dts)
-    ph = ",".join("?" for _ in valid_etfs)
+    ph = ",".join("?" for _ in query_syms)
     df = pd.read_sql_query(
         f"""
         SELECT dt, symbol, series, open, high, low, close, turnover_lacs
@@ -130,20 +161,29 @@ def run_w3_scan(
         ORDER BY symbol, dt
         """,
         conn,
-        params=[min_dt, latest_dt, *valid_etfs],
+        params=[min_dt, latest_dt, *query_syms],
     )
     has_ca_tbl = conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='corp_actions'").fetchone()
-    major_ca_set = (
-        {(r[0], r[1]) for r in conn.execute("SELECT ex_dt, symbol FROM corp_actions WHERE is_major = 1 AND ex_dt >= ? AND ex_dt <= ?", (min_dt, latest_dt)).fetchall()}
-        if has_ca_tbl else set()
-    )
+    major_ca_map: dict[tuple[str, str], str] = {}
+    upcoming_ca_map: dict[str, list[tuple[str, str]]] = {}
+    if has_ca_tbl:
+        up_end = (date.fromisoformat(latest_dt) + timedelta(days=7)).strftime("%Y-%m-%d")
+        for ex_dt, csym, csubj in conn.execute(
+            "SELECT ex_dt, symbol, subject FROM corp_actions WHERE is_major = 1 AND ex_dt >= ? AND ex_dt <= ?",
+            (min_dt, up_end),
+        ).fetchall():
+            if ex_dt <= latest_dt:
+                major_ca_map[(ex_dt, csym)] = csubj
+            else:
+                upcoming_ca_map.setdefault(csym, []).append((ex_dt, csubj))
     conn.close()
 
     g = df.groupby("symbol", sort=False)
     prev_c = g["close"].shift(1)
     df["ret_1d"] = df["close"] / prev_c - 1.0
     df["ret_60d"] = df["close"] / g["close"].shift(60) - 1.0
-    df["ca_flag"] = [(d, s) in major_ca_set for d, s in zip(df["dt"], df["symbol"])]
+    df["ca_subject"] = [major_ca_map.get((d, s), "") for d, s in zip(df["dt"], df["symbol"])]
+    df["ca_flag"] = df["ca_subject"] != ""
     df["split_flag"] = (
         df["ca_flag"]
         | ((df["open"] / prev_c - 1.0).abs() > 0.25)
@@ -154,28 +194,44 @@ def run_w3_scan(
     df["med_turn_20d"] = g["turnover_lacs"].transform(lambda s: s.rolling(20, min_periods=20).median())
     df["ann_vol"] = g["ret_1d"].transform(lambda s: s.rolling(20, min_periods=15).std()) * np.sqrt(250.0)
 
-    today = df[(df["dt"] == latest_dt) & (df["series"] == "EQ")].copy()
+    today_all = df[df["dt"] == latest_dt].copy()
+    today = today_all[(today_all["series"] == "EQ") & (today_all["symbol"].isin(valid_etfs))].copy()
     today["etf_type"] = today["symbol"].map(etf_type_map).fillna("")
     today["etf_key"] = today["symbol"].map(etf_key_map).fillna("")
 
+    avail_cash = float(free_cash) if free_cash is not None else float(capital)
+    max_tot_wt = 0.50 if shared_pool else 0.96
+    mode_lbl = "SHARED-POOL (Max 50% Sweep)" if shared_pool else "SILOED (Max 96%)"
+
     print("=" * 88)
-    print(f"W3 ZERO-STT DOMESTIC ETF SCANNER (Vol-Target {vol_target_ann*100:.0f}% + EMA50 Exit) | Date: {latest_dt} | Cap: ₹{capital:,.0f}")
+    print(f"W3 ZERO-STT DOMESTIC ETF SCANNER [{mode_lbl} | Vol-Target {vol_target_ann*100:.0f}% + EMA50]")
+    print(f"Date: {latest_dt} | Cap: ₹{capital:,.0f} | Free Cash: ₹{avail_cash:,.0f}")
     if etf_age_d > 14.0:
         print(f"⚠️ WARN: Official NSE ETF Master ({ETF_MASTER_PATH.name}) is {etf_age_d:.0f} days old — run daily_scanner_vps.py to refresh!")
     print("=" * 88)
 
     if open_positions:
         print("\n[OPEN ETF DAILY EMA50 HEALTH CHECK]")
-        tidx = today.set_index("symbol")
+        tidx = today_all.set_index("symbol")
         for sym, epx in open_positions.items():
             if sym not in tidx.index:
                 print(f"  - {sym}: not found in today's Bhavcopy.")
                 continue
             r = tidx.loc[sym]
             cls, e50 = float(r["close"]), float(r["ema50"])
-            pnl = (cls / epx - 1.0) * 100.0
-            status = "🚨 CLOSE < EMA50 -> EXIT T+1 09:30 AM" if cls < e50 else "HOLD ✅ (Above EMA50)"
-            print(f"  - {sym}: Close={cls:.2f} (Entry {epx:.2f} = {pnl:+.2f}%) | EMA50={e50:.2f} -> {status}")
+            alerts = []
+            if str(r["series"]) == "BE":
+                alerts.append("⚠️ MOVED TO BE SERIES")
+            if bool(r["ca_flag"]):
+                alerts.append(f"ℹ️ EX-DATE TODAY: {r['ca_subject']} (do NOT false-exit on unadjusted drop!)")
+            if sym in upcoming_ca_map:
+                nxt_dt, nxt_sub = upcoming_ca_map[sym][0]
+                alerts.append(f"📅 UPCOMING CA {nxt_dt}: {nxt_sub}")
+            if cls < e50 and not bool(r["ca_flag"]):
+                alerts.append("🚨 CLOSE < EMA50 -> EXIT T+1 09:30 AM")
+            status = " | ".join(alerts) if alerts else "HOLD ✅ (Above EMA50)"
+            pnl_txt = f" (Entry {epx:.2f} = {(cls / epx - 1.0) * 100.0:+.2f}%)" if epx is not None else ""
+            print(f"  - {sym}: Close={cls:.2f}{pnl_txt} | EMA50={e50:.2f} -> {status}")
 
     cands = today[
         (~today["split_flag"])
@@ -196,47 +252,81 @@ def run_w3_scan(
     cands["score"] = cands["ret_60d"] / cands["ann_vol"]
     top = cands.sort_values("score", ascending=False).head(top_k)
 
-    base_wt = 0.96 / top_k
+    # Exclude symbols or same underlying metal already held in Champion v3 (Shared-Pool overlap guard)
+    v3_keys = {etf_key_map.get(s, "") for s in v3_open_syms if etf_key_map.get(s, "")}
+    base_wt = max_tot_wt / top_k
+    min_order = min(8_000.0, capital * 0.08)
     rows = []
-    tot_wt = 0.0
+    tot_alloc = 0.0
+    rem_cash = avail_cash
     for _, r in top.iterrows():
+        sym = str(r["symbol"])
+        ekey = str(r["etf_key"])
+        if sym in v3_open_syms or (ekey and ekey in v3_keys):
+            print(f"  [V3 OVERLAP GUARD] Skipped {sym} ({ekey}) — already held in Champion v3!")
+            continue
         cls = float(r["close"])
         av = float(r["ann_vol"])
         wt = min(base_wt, base_wt * (vol_target_ann / max(av, 0.06)))
-        alloc = capital * wt
-        qty = int(alloc / cls)
-        tot_wt += wt
+        target_alloc = capital * wt
+        alloc_cap = min(target_alloc, rem_cash * 0.99)
+        qty = int(alloc_cap / cls)
+        pos_val = qty * cls
+        if qty <= 0 or pos_val < min_order:
+            print(f"  [SKIP CASH/SIZE] {sym} (Alloc ₹{pos_val:,.0f} < min ₹{min_order:,.0f} | Free Cash ₹{rem_cash:,.0f})")
+            continue
+        note = "Cash-Capped" if (rem_cash * 0.99) < target_alloc else "OK"
+        if sym in upcoming_ca_map:
+            nxt_dt, nxt_sub = upcoming_ca_map[sym][0]
+            note += f" | ⚠️ CA {nxt_dt}"
+        rem_cash = max(0.0, rem_cash - pos_val)
+        tot_alloc += pos_val
         rows.append(
             {
-                "Symbol": r["symbol"],
+                "Symbol": sym,
                 "Type": r["etf_type"],
-                "Underlying": r["etf_key"][:22],
+                "Underlying": ekey[:22],
                 "Close": round(cls, 2),
                 "EMA50": round(float(r["ema50"]), 2),
                 "Ret60d%": round(float(r["ret_60d"]) * 100, 1),
                 "AnnVol%": round(av * 100, 1),
                 "Score": round(float(r["score"]), 2),
-                "Wt%": round(wt * 100, 1),
-                "Alloc₹": round(qty * cls, 0),
+                "Wt%": round((pos_val / capital) * 100.0, 1),
+                "Alloc₹": round(pos_val, 0),
                 "Qty": qty,
+                "Note": note,
             }
         )
 
+    if not rows:
+        print("\nNo W3 ETF orders executable after Overlap / Free-Cash guards. Keep cash in LIQUIDBEES / LIQUIDCASE.")
+        return
+
     print(f"\nTop-{top_k} Monthly Target Allocation (Rebalance every 20 trading days at T+1 Open):")
     print(pd.DataFrame(rows).to_string(index=False))
-    idle_pct = max(0.0, (1.0 - tot_wt) * 100.0)
-    print(f"\nIdle Cash -> Park {idle_pct:.1f}% (≈ ₹{capital * idle_pct / 100.0:,.0f}) in LIQUIDBEES / LIQUIDCASE.")
-    print("Daily Rule: If any held ETF closes < EMA50 -> exit next morning at 09:30 AM (T+1 Open).")
+    print(f"\nRemaining Idle Cash -> Park ₹{rem_cash:,.0f} ({rem_cash / capital * 100.0:.1f}% of Cap) in LIQUIDBEES / LIQUIDCASE.")
+    print("Daily Rule: If any held ETF closes < EMA50 (non-CA day) -> exit next morning at 09:30 AM (T+1 Open).")
 
 
 def main() -> None:
     p = argparse.ArgumentParser()
-    p.add_argument("--capital", type=float, default=150_000.0, help="Capital allocated to W3 ETF engine (e.g. 30% of ₹5L = ₹1.5L)")
-    p.add_argument("--open", type=str, default=None, help="Open ETFs for daily EMA50 check, e.g. PHARMABEES:22.5,GOLDBEES:102")
+    p.add_argument("--capital", type=float, default=150_000.0, help="Total capital (use full account capital with --shared-pool)")
+    p.add_argument("--free-cash", type=float, default=None, help="Available free cash in INR (caps W3 allocation to free_cash * 0.99)")
+    p.add_argument("--shared-pool", action="store_true", help="Shared-Pool mode (max 50% W3 idle-cash sweep = 25% per slot)")
+    p.add_argument("--v3-open", type=str, default=None, help="Symbols held in Champion v3 to prevent duplicate ETF/metal overlap, e.g. GOLDBEES")
+    p.add_argument("--open", type=str, default=None, help="Open W3 ETFs for daily EMA50 check, e.g. PHARMABEES:22.5,GOLDBEES:102 (or plain PHARMABEES)")
     p.add_argument("--date", type=str, default=None, help="Optional YYYY-MM-DD historical scan date")
     p.add_argument("--allow-stale", action="store_true", help="Override Stale Data safety block")
     args = p.parse_args()
-    run_w3_scan(capital=args.capital, as_of_dt=args.date, open_positions=_parse_open(args.open), allow_stale=args.allow_stale)
+    run_w3_scan(
+        capital=args.capital,
+        as_of_dt=args.date,
+        open_positions=_parse_open(args.open),
+        allow_stale=args.allow_stale,
+        shared_pool=args.shared_pool,
+        free_cash=args.free_cash,
+        v3_open_syms=_parse_syms(args.v3_open),
+    )
 
 
 if __name__ == "__main__":
