@@ -10,27 +10,27 @@
   Gold/Silver COMM_ETF  : ₹ 38.47 (0.038%)
   Equity Index EQ_ETF   : ₹ 39.55 (0.040%)
   Stock Intraday MIS    : ₹ 84.74 (0.085%)
-  symbol_renames: 1084 NSE renames applied
+  symbol_renames: 1104 NSE renames applied
 
   Backtest Window: 2023-03-22 -> 2026-12-28 (933 trading days = 3.770 calendar years)
 
 === 3. CHAMPION v3 PURE STRATEGY STRESS TABLE (0% IDLE CASH, STRICT PARTIAL) ===
                               scenario  n  win%      net   end_eq  cagr%   pf   dd%  sharpe   exTop3      Y23     Y24      Y25      Y26
-          v3 [₹5L, 1x Slip, 1.6% Risk] 59  71.2 367261.0 913896.0  17.35 4.72 -4.69    2.33 273202.0   6291.0 85759.0 100787.0 174424.0
-          v3 [₹5L, 2x Slip, 1.6% Risk] 59  67.8 305231.0 848201.0  15.05 3.75 -4.96    2.06 218245.0  -8511.0 61324.0  91845.0 160573.0
-       v3 [₹5L, 3x + ₹20 Brok Torture] 59  67.8 291166.0 833033.0  14.50 3.58 -5.01    1.99 206101.0 -10268.0 57526.0  87918.0 155990.0
-         v3 [₹5L, --conservative 1.1%] 58  72.4 274179.0 805743.0  13.49 4.34 -4.44    2.32 213582.0   2479.0 68124.0  91215.0 112361.0
-          v3 [₹1L, 1x Slip, 1.6% Risk] 55  72.7  72938.0 182199.0  17.25 5.26 -4.77    2.47  54268.0   1061.0 21477.0  16049.0  34351.0
-          v3 [₹1L, 2x Slip, 1.6% Risk] 54  68.5  53585.0 161727.0  13.60 3.85 -4.72    2.04  37244.0  -1847.0 10665.0  14544.0  30223.0
-         v3 [₹50k, 1x Slip, 1.6% Risk] 48  72.9  27617.0  81661.0  13.90 4.79 -4.82    2.28  19351.0    411.0  5421.0   7249.0  14536.0
-              v2 [₹5L, 1x] (no Amihud) 72  61.1 265749.0 794784.0  13.08 2.63 -4.67    1.80 181106.0  20526.0 83466.0  60594.0 101163.0
-v3 [₹5L, 1x] Amihud median incl. today 59  71.2 367261.0 913896.0  17.35 4.72 -4.69    2.33 273202.0   6291.0 85759.0 100787.0 174424.0
-    v3 [₹5L, 1x] Amihud on stocks only 60  70.0 371777.0 918660.0  17.51 4.69 -4.74    2.35 277364.0   6291.0 83708.0 106492.0 175286.0
-  Saved trade ledger -> /projects/sandbox/Gemini-Trading/data/champion_v3_trades.csv (59 trades)
+          v3 [₹5L, 1x Slip, 1.6% Risk] 61  70.5 388999.0 936765.0  18.12 4.88 -4.69    2.38 292542.0   6291.0 85759.0 118130.0 178819.0
+          v3 [₹5L, 2x Slip, 1.6% Risk] 61  67.2 325606.0 869691.0  15.82 3.89 -4.96    2.11 236421.0  -8511.0 61324.0 108042.0 164751.0
+       v3 [₹5L, 3x + ₹20 Brok Torture] 60  66.7 311337.0 854270.0  15.27 3.72 -5.01    2.04 223988.0 -10268.0 57526.0 103980.0 160099.0
+         v3 [₹5L, --conservative 1.1%] 59  71.2 272525.0 803923.0  13.42 4.28 -4.44    2.30 212165.0   2479.0 68124.0  89816.0 112106.0
+          v3 [₹1L, 1x Slip, 1.6% Risk] 55  72.7  78626.0 188194.0  18.26 5.83 -4.77    2.52  59419.0   1061.0 21477.0  20567.0  35521.0
+          v3 [₹1L, 2x Slip, 1.6% Risk] 54  68.5  57965.0 166322.0  14.45 4.21 -4.72    2.09  40899.0  -1847.0 10665.0  17994.0  31153.0
+         v3 [₹50k, 1x Slip, 1.6% Risk] 47  72.3  27184.0  81211.0  13.73 4.98 -4.82    2.22  18919.0    411.0  5421.0   6880.0  14472.0
+              v2 [₹5L, 1x] (no Amihud) 73  61.6 293991.0 824165.0  14.18 2.84 -4.67    1.88 206360.0  20526.0 83466.0  85261.0 104738.0
+v3 [₹5L, 1x] Amihud median incl. today 61  70.5 388999.0 936765.0  18.12 4.88 -4.69    2.38 292542.0   6291.0 85759.0 118130.0 178819.0
+    v3 [₹5L, 1x] Amihud on stocks only 62  69.4 384664.0 932200.0  17.97 4.77 -4.74    2.36 288754.0   6291.0 83708.0 116668.0 177997.0
+  Saved trade ledger -> /projects/sandbox/Gemini-Trading/data/champion_v3_trades.csv (61 trades)
 
-=== 4. TRADE FORENSIC AUDIT (59 TRADES) ===
+=== 4. TRADE FORENSIC AUDIT (61 TRADES) ===
   F&O Signal Leakage: 0 | Split Exits: 0
-  Exit reasons: TARGET 14, BE_HARD 13, PROFIT_DUMP_T1 10, HARD_SL 6, DELIV_DUMP_T1 4, STRAT_SL 4, HOLD_50D 4, MKT_RED_T1 2, DAY1_CUT 2
+  Exit reasons: TARGET 15, BE_HARD 12, PROFIT_DUMP_T1 10, DELIV_DUMP_T1 6, HARD_SL 6, STRAT_SL 4, HOLD_50D 4, MKT_RED_T1 2, DAY1_CUT 2
 
 === 5. EXPLICIT-CASH (+6% LIQBEES) + W3 ETF (5 OFFSETS) + 70/30 BLEND ===
        portfolio   end_eq  cagr%    dd%  calmar  sharpe  splits
@@ -40,19 +40,19 @@ W3 Offset Day+08 936997.0  18.13 -13.78    1.32    1.63       0
 W3 Offset Day+12 844198.0  14.90 -11.72    1.27    1.48       0
 W3 Offset Day+16 873481.0  15.95 -12.19    1.31    1.39       0
 
-  Daily Return Correlation (v3 vs W3): 0.065
+  Daily Return Correlation (v3 vs W3): 0.059
                                      portfolio    end_eq  cagr%   dd%  calmar  sharpe
-               100% Champion v3 (+ 6% LiqBees) 1083332.0  22.76 -4.65    4.90    2.91
-100% v3 TORTURE (3x Slip + ₹20 Brok + LiqBees)  997742.0  20.11 -4.88    4.12    2.65
+               100% Champion v3 (+ 6% LiqBees) 1092114.0  23.03 -4.65    4.95    2.78
+100% v3 TORTURE (3x Slip + ₹20 Brok + LiqBees) 1006270.0  20.38 -4.88    4.18    2.53
      100% W3 Zero-STT ETF (VolTgt 12% + EMA50)  855206.0  15.30 -8.92    1.72    1.50
-         70% v3 Champion + 30% W3 Zero-STT ETF 1014894.0  20.66 -3.28    6.30    3.17
+         70% v3 Champion + 30% W3 Zero-STT ETF 1021042.0  20.85 -3.28    6.36    3.08
 
   Calendar-year returns %:
       v3+LiqBees     W3  70/30
 dt                            
 2023        4.93  18.24   8.92
 2024       21.13  15.36  19.25
-2025       26.37  21.67  24.89
-2026       34.87   3.04  25.10
+2025       27.42  21.67  25.60
+2026       34.84   3.04  25.14
 
-  Monte Carlo (1,000 runs): Median DD=-4.00% | 95th Pct DD=-6.73% | 99th Pct DD=-8.27% | 95th Streak=5
+  Monte Carlo (1,000 runs): Median DD=-4.08% | 95th Pct DD=-6.86% | 99th Pct DD=-8.67% | 95th Streak=5

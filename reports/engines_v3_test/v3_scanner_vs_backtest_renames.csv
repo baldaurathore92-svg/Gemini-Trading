@@ -1074,7 +1074,7 @@ date,scanner_gate,scanner_picks,backtest_ranked,backtest_expected_picks,match
 2025-05-02,OPEN,-,-,-,yes
 2025-05-05,OPEN,GOLDADD,GOLDADD,GOLDADD,yes
 2025-05-06,CLOSED,-,-,-,yes
-2025-05-07,OPEN,SETFNIF50,SETFNIF50,SETFNIF50,yes
+2025-05-07,OPEN,-,-,-,yes
 2025-05-08,CLOSED,-,-,-,yes
 2025-05-09,CLOSED,-,-,-,yes
 2025-05-12,OPEN,-,-,-,yes
@@ -1083,7 +1083,7 @@ date,scanner_gate,scanner_picks,backtest_ranked,backtest_expected_picks,match
 2025-05-15,OPEN,-,-,-,yes
 2025-05-16,OPEN,-,-,-,yes
 2025-05-19,OPEN,KIMS,KIMS,KIMS,yes
-2025-05-20,OPEN,-,-,-,yes
+2025-05-20,OPEN,SBIGOLD,SBIGOLD,SBIGOLD,yes
 2025-05-21,OPEN,SHYAMMETL,SHYAMMETL,SHYAMMETL,yes
 2025-05-22,OPEN,-,-,-,yes
 2025-05-23,OPEN,-,-,-,yes
@@ -1098,7 +1098,7 @@ date,scanner_gate,scanner_picks,backtest_ranked,backtest_expected_picks,match
 2025-06-05,OPEN,HYUNDAI,HYUNDAI,HYUNDAI,yes
 2025-06-06,OPEN,-,-,-,yes
 2025-06-09,OPEN,-,-,-,yes
-2025-06-10,OPEN,-,-,-,yes
+2025-06-10,OPEN,SBIGOLD,SBIGOLD,SBIGOLD,yes
 2025-06-11,OPEN,KPRMILL,KPRMILL,KPRMILL,yes
 2025-06-12,OPEN,-,-,-,yes
 2025-06-13,OPEN,-,-,-,yes

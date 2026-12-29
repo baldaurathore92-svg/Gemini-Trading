@@ -222,6 +222,8 @@ def sync_from_api(conn: sqlite3.Connection) -> tuple[list[str], str | None]:
         conn.execute("DELETE FROM corp_actions WHERE ex_dt >= ?", (window["start"],))
         conn.executemany("INSERT OR REPLACE INTO corp_actions VALUES (?,?,?,?,?)", actions)
     warnings_out += nse_symbols.refresh(conn)
+    for old, new, day in nse_symbols.detect(conn):
+        print(f"[SYNC] NSE rename not in NSE's list, found from prices: {old} -> {new} ({day})")
     with conn:  # NSE lists old actions under the newest name; keep a copy under the name of the ex-date too
         conn.executemany("INSERT OR IGNORE INTO corp_actions VALUES (?,?,?,?,?)", nse_symbols.orphan_corporate_actions(conn))
     print(
