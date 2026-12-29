@@ -1,0 +1,59 @@
+{
+  "E4 default (RSI2<10), net": {
+    "trades": 2568,
+    "win%": 59.2,
+    "pf": 0.99,
+    "avg_trade%": 0.26,
+    "avg_days": 3.9,
+    "charges": 314589.0,
+    "avg_positions": 6.8,
+    "end": 528471.0,
+    "cagr%": 0.93,
+    "dd%": -34.16,
+    "calmar": 0.03,
+    "sharpe": 0.14
+  },
+  "E4 best stocks (RSI2<2), net": {
+    "trades": 1584,
+    "win%": 61.0,
+    "pf": 1.21,
+    "avg_trade%": 0.55,
+    "avg_days": 3.9,
+    "charges": 253993.0,
+    "avg_positions": 4.1,
+    "end": 921778.0,
+    "cagr%": 10.76,
+    "dd%": -16.17,
+    "calmar": 0.67,
+    "sharpe": 0.84
+  },
+  "E4 best stocks (RSI2<2), no charges/slippage": {
+    "trades": 1584,
+    "win%": 67.6,
+    "pf": 1.73,
+    "avg_trade%": 0.85,
+    "avg_days": 3.9,
+    "charges": 0.0,
+    "avg_positions": 4.1,
+    "end": 2162629.0,
+    "cagr%": 27.71,
+    "dd%": -12.96,
+    "calmar": 2.14,
+    "sharpe": 1.89
+  },
+  "All cash in LiquidBees": {
+    "trades": 0,
+    "end": 687182.0,
+    "cagr%": 5.45,
+    "dd%": 0.0,
+    "calmar": 99.0,
+    "sharpe": 74.38
+  },
+  "random_entries": {
+    "runs": 30,
+    "median_cagr%": -6.705,
+    "p95_cagr%": 0.04099999999999415,
+    "max_cagr%": 1.5,
+    "beat_best": 0
+  }
+}

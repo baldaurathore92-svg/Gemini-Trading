@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Production Standalone Scanner for Engine #2: W3 Zero-STT Domestic ETF Dual Momentum.
 
-Strategy (100% Clean 914-Day Audited: 17.51% Siloed CAGR, 5/5 Rebalance Offsets Green,
-Corr 0.048 with Champion v3 | Shared-Pool with v3: 30.71% CAGR, Max DD -3.89%, Sharpe 3.27):
+Strategy: Engine #2 (6.5-yr audit 2020-06..2026-12, ₹5L, real LiquidBees, before tax: 11.8%-15.7% CAGR over the
+5 rebalance offsets, max DD -8.4% to -14.4%, corr 0.07 with Champion v3 | Shared-Pool with v3: 18.6% CAGR, DD -5.0%):
 - Universe: Official NSE Equity & Gold/Silver Commodity ETFs (>= ₹5 Cr 20d Median Turnover).
   * Excludes International/FoF ETFs (MON100, MAFANG, HNGSNGBEES, MASPTOP50, MONQ50, MAHKTECH) & Debt/Liquid ETFs.
   * Deduplicated to #1 most liquid ETF per Underlying Key.
@@ -193,8 +193,8 @@ def run_w3_scan(
     dts = [
         r[0]
         for r in conn.execute(
-            "SELECT DISTINCT dt FROM eod_bhav WHERE dt <= ? ORDER BY dt DESC LIMIT 200",
-            (latest_dt,),
+            "SELECT DISTINCT dt FROM eod_bhav WHERE dt <= ? ORDER BY dt DESC LIMIT ?",
+            (latest_dt, 400),  # 400 sessions: EMA50 identical to backtest_champion_v2_u5.py
         ).fetchall()
     ]
     if not dts:

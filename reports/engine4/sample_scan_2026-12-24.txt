@@ -1,0 +1,22 @@
+================================================================================================
+ENGINE #4 — MEAN REVERSION (STOCKS RSI2<10 SMA5-exit hold<=10 max10 stop15%) | Date: 2026-12-24 | Cap: ₹200,000 | Slot: ₹20,000
+================================================================================================
+[OPEN POSITION CHECK] (exit signals use today's close; sell at the next open)
+  - RELIANCE: Qty=10 | Close 1228.80 vs SMA5 1236.06 | held 4 sessions -> HOLD ✅
+
+Oversold uptrend stocks (RSI2 < 10, close > SMA200): 35 | free slots 9/10 | new buys allowed today: 2
+    Symbol    Close  RSI2  Turn20dCr Action Qty
+ RATNAVEER   296.45   0.4      126.8    BUY  67
+    INDIGO  5300.00   0.5      439.8    BUY   3
+    NAUKRI  1188.20   0.9      103.9      -    
+ROLEXRINGS   189.25   1.9       38.1      -    
+ SOLARINDS 19440.00   2.6      194.7      -    
+  HDFCLIFE   583.15   2.6      124.9      -    
+      CDSL  1368.00   3.0      194.1      -    
+   HCLTECH  1394.00   3.5      386.7      -    
+
+Execution Rules (Engine #4):
+  1. BUY at the next open (09:15-09:20, limit <= open +0.5%). Skip a stock locked at upper circuit.
+  2. SELL at the next open when the close is above SMA5, after 10 sessions, or 15% below entry.
+  3. Max 10 stocks, each ≈ capital / 10; max 2 new buys a day.
+  4. Pass every holding with --open SYM:QTY:ENTRY_DATE so the exit rules can be checked.

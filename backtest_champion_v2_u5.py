@@ -462,8 +462,7 @@ def run_u5_champion(
         "end_eq": round(float(edf["equity"].iloc[-1]), 0),
         "cagr%": round(cagr, 2), "pf": round(pf, 2), "dd%": round(dd, 2), "sharpe": round(sh, 2),
         "exTop3": round(float(srtd[3:].sum()), 0) if len(srtd) > 3 else 0,
-        "Y23": round(yp.get("2023", 0), 0), "Y24": round(yp.get("2024", 0), 0),
-        "Y25": round(yp.get("2025", 0), 0), "Y26": round(yp.get("2026", 0), 0),
+        **{f"Y{y[2:]}": round(v, 0) for y, v in sorted(yp.items())},  # every year, weak ones included
     }
     return stats, tdf, edf
 
@@ -585,8 +584,57 @@ def eq_metrics(name: str, eq: pd.Series, init_cap: float, cal_yrs: float) -> dic
     }
 
 
+def mix_engines(curves: dict[str, pd.Series], weights, friction: float = 0.0015, capital: float = 500_000.0) -> pd.Series:
+    """Portfolio holding engine equity curves in `weights`, rebalanced on the first session of every calendar year
+    (friction on the money moved). weights="riskparity": each year 1 / trailing-252-day volatility of each engine."""
+    df = pd.DataFrame(curves).dropna()
+    rets = df.pct_change().fillna(0.0)
+    names = list(df.columns)
+    value, hold, year, out = capital, None, None, []
+    for i, dt in enumerate(df.index):
+        if dt[:4] != year:
+            year = dt[:4]
+            if weights == "riskparity":
+                hist = rets.iloc[max(0, i - 252):i]
+                vol = hist.std() if len(hist) >= 60 else pd.Series(1.0, index=names)
+                w = (1.0 / vol.replace(0, np.nan)).fillna(0.0)
+                w = (w / w.sum()).to_dict()
+            else:
+                w = weights
+            target = {n: value * w.get(n, 0.0) for n in names}
+            if hold is not None:
+                value -= friction * sum(abs(hold[n] - target[n]) for n in names) / 2
+                target = {n: value * w.get(n, 0.0) for n in names}
+            hold = target
+        else:
+            for n in names:
+                hold[n] *= 1.0 + rets.at[dt, n]
+        value = sum(hold.values())
+        out.append(value)
+    return pd.Series(out, index=df.index)
+
+
+def yearly_table(series: dict[str, pd.Series]) -> pd.DataFrame:
+    """Calendar-year return % of each equity curve (every year shown)."""
+    rows = {}
+    for name, s in series.items():
+        s = s.dropna()
+        prev, r = float(s.iloc[0]), {}
+        for y, part in s.groupby(s.index.str[:4]):
+            r[y] = round((float(part.iloc[-1]) / prev - 1.0) * 100.0, 2)
+            prev = float(part.iloc[-1])
+        rows[name] = r
+    return pd.DataFrame(rows).T
+
+
 def main() -> None:
-    conn = sqlite3.connect(str(DB_PATH))
+    import argparse
+
+    ap = argparse.ArgumentParser(description="Engine #1 (v3) + Engine #2 (W3) + Engine #3 (Momentum) + Mix audit suite")
+    ap.add_argument("--db", default=str(DB_PATH))
+    ap.add_argument("--skip-engine3", action="store_true", help="skip sections 7-8 (Engine #3 and mixes)")
+    args = ap.parse_args()
+    conn = sqlite3.connect(args.db)
     audit_database(conn)
     dates, by_dt, reg, get_fo_set, ret_piv = load_clean_4yr_dataset(conn)
     cal_yrs = (pd.Timestamp(dates[-1]) - pd.Timestamp(dates[0])).days / 365.25
@@ -698,6 +746,60 @@ def main() -> None:
     ]:
         sp_rows.append({"mode": lbl, **run_shared_pool_audited(dates, by_dt, reg, get_fo_set, ret_piv, **kw)})
     print(pd.DataFrame(sp_rows).to_string(index=False))
+    if args.skip_engine3:
+        conn.close()
+        return
+
+    import engine3_momentum as E3
+
+    print("\n=== 7. ENGINE #3: 12-1M MOMENTUM TOP-20 (ADJUSTED PRICES, T+1 OPEN, CIRCUIT LOCKS, REAL LIQBEES) ===")
+    piv = E3.load_panel(conn, master_path=ETF_MASTER_PATH)
+    e3_rows, e3_runs = [], {}
+    for lbl, kw in [
+        ("E3 [₹5L, 0.15% Slip]",            dict(capital=500_000.0)),
+        ("E3 [₹5L, 2x Slip + ₹20 Brok]",    dict(capital=500_000.0, slip=0.003, brokerage=20.0)),
+        ("E3 [₹2L, 0.15% Slip]",            dict(capital=200_000.0)),
+        ("E3 [₹5L, Breadth50<45% -> Cash]", dict(capital=500_000.0, p=E3.Params(regime="breadth50"))),
+    ]:
+        prm = kw.pop("p", E3.Params())
+        r = E3.simulate(piv, prm, start="2021-03-01", end=dates[-1], liq_rates=REAL_LIQ_YR, charges=calc_exact_charges, **kw)
+        e3_runs[lbl] = r
+        t = r["trades"]
+        pf3 = float(t.loc[t.net > 0, "net"].sum() / abs(t.loc[t.net <= 0, "net"].sum())) if (t.net <= 0).any() else 99.0
+        e3_rows.append({"scenario": lbl, "n": len(t), "win%": round(float((t.net > 0).mean() * 100), 1), "pf": round(pf3, 2),
+                        "charges": round(r["charges"], 0), **E3.metrics(r["equity"], kw["capital"])})
+    print(pd.DataFrame(e3_rows).to_string(index=False))
+    e3_eq = e3_runs["E3 [₹5L, 0.15% Slip]"]["equity"]
+    t3 = e3_runs["E3 [₹5L, 0.15% Slip]"]["trades"].sort_values("net", ascending=False)
+    print(f"  Top-10 trades = {t3['net'].head(10).sum() / t3['net'].sum() * 100:.0f}% of net profit | "
+          f"Circuit blocks: {e3_runs['E3 [₹5L, 0.15% Slip]']['blocked']}")
+
+    print("\n=== 8. MIX ENGINES (SEPARATE SLEEVES, YEARLY REBALANCE + 0.15% FRICTION, REAL LIQBEES, BEFORE TAX) ===")
+    start = e3_eq.index[0]
+
+    def rb(x: pd.Series) -> pd.Series:
+        x = x[x.index >= start].dropna()
+        return x / x.iloc[0] * 500_000.0
+
+    curves = {"v3": rb(e_u5), "W3": rb(edf_w3_main["equity"]), "E3": rb(e3_eq)}
+    nifty = piv["adj_close"]["NIFTYBEES"].dropna()
+    series = {
+        "Engine #1 v3 alone": curves["v3"], "Engine #2 W3 alone": curves["W3"], "Engine #3 E3 alone": curves["E3"],
+        "Nifty 50 (NIFTYBEES)": rb(nifty),
+        "MIX-GROWTH 60% v3 + 40% E3": mix_engines(curves, {"v3": 0.6, "E3": 0.4}),
+        "MIX 50% v3 + 50% E3": mix_engines(curves, {"v3": 0.5, "E3": 0.5}),
+        "MIX-TRIO 40% v3 + 20% W3 + 40% E3": mix_engines(curves, {"v3": 0.4, "W3": 0.2, "E3": 0.4}),
+        "MIX-BALANCED Risk-Parity v3+W3+E3": mix_engines(curves, "riskparity"),
+        "MIX 70% v3 + 30% W3": mix_engines(curves, {"v3": 0.7, "W3": 0.3}),
+    }
+    yrs = (pd.Timestamp(series["Engine #1 v3 alone"].index[-1]) - pd.Timestamp(start)).days / 365.25
+    print(f"  Window: {start} -> {dates[-1]} ({yrs:.2f} years)")
+    print(pd.DataFrame([eq_metrics(k, v, 500_000.0, yrs) for k, v in series.items()]).to_string(index=False))
+    print("\n  Calendar-year returns % (every year):")
+    print(yearly_table(series).to_string())
+    corr = pd.DataFrame({k: v.pct_change() for k, v in {**curves, "Nifty": rb(nifty)}.items()}).dropna().corr()
+    print("\n  Daily return correlation:")
+    print(corr.round(3).to_string())
     conn.close()
 
 
