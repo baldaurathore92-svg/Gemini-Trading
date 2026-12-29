@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Production Standalone Scanner for Engine #2: W3 Zero-STT Domestic ETF Dual Momentum.
+"""Production Scanner for Engine #2: W3 Zero-STT Domestic ETF Dual Momentum.
 
-Strategy (100% Clean 909-Day Audited: 21.2% CAGR, 5/5 Rebalance Offsets Green, Corr 0.061 with U5):
+Strategy:
 - Universe: Official NSE Equity & Gold/Silver Commodity ETFs (>= ₹5 Cr 20d Median Turnover).
   * Excludes International/FoF ETFs (MON100, MAFANG, HNGSNGBEES, MASPTOP50, MONQ50, MAHKTECH) & Debt/Liquid ETFs.
   * Deduplicated to #1 most liquid ETF per Underlying Key.
@@ -13,6 +13,9 @@ Strategy (100% Clean 909-Day Audited: 21.2% CAGR, 5/5 Rebalance Offsets Green, C
   * Remainder automatically stays safe in LIQUIDBEES / LIQUIDCASE!
 - Daily Trend-Break Exit (Run daily or pass --open):
   * If any held ETF closes below EMA50 -> Exit next morning at 09:30 AM (T+1 Open).
+
+Data: the same SQLite as daily_scanner_vps.py, refreshed from the Data-Recorder API (DATA_API_URL,
+DATA_API_TOKEN) before every scan unless --no-fetch is given.
 
 Usage:
   python3 etf_w3_monthly_scanner.py --capital 150000
@@ -31,8 +34,10 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
+import nse_symbols
+from daily_scanner_vps import DB_PATH, LOOKBACK_SESSIONS, ensure_tables, sync_from_api
+
 BASE_DIR = Path(__file__).resolve().parent
-DB_PATH = BASE_DIR / "data" / "trading.db"
 ETF_MASTER_PATH = BASE_DIR / "data" / "eq_etfseclist.csv"
 IST = timezone(timedelta(hours=5, minutes=30))
 INTL_PAT = "MON100|MAFANG|HNGSNGBEES|MASPTOP50|MONQ50|MAHKTECH|EBBETF"
@@ -78,50 +83,58 @@ def run_w3_scan(
     as_of_dt: str | None = None,
     open_positions: dict[str, float] | None = None,
     allow_stale: bool = False,
+    expected_dt: str | None = None,
+    sync_warnings: list[str] | None = None,
 ) -> None:
     if capital <= 0:
         raise ValueError("--capital must be greater than 0.")
     open_positions = open_positions or {}
     if not DB_PATH.exists():
-        raise RuntimeError(f"Missing {DB_PATH}. Run daily_scanner_vps.py first to sync NSE data.")
+        raise RuntimeError(f"Missing {DB_PATH}. Run without --no-fetch to sync from the Data-Recorder API.")
     if not ETF_MASTER_PATH.exists():
-        raise RuntimeError(f"Missing {ETF_MASTER_PATH}. Run daily_scanner_vps.py first to sync NSE data.")
+        raise RuntimeError(f"Missing {ETF_MASTER_PATH}. Run without --no-fetch to download the NSE ETF master.")
 
     etf_age_d = (time.time() - ETF_MASTER_PATH.stat().st_mtime) / 86400.0
     etf_df = pd.read_csv(ETF_MASTER_PATH)
     etf_df.columns = [c.strip() for c in etf_df.columns]
-    etf_type_map = dict(zip(etf_df["Symbol"].str.strip(), etf_df["ETF Underlying"].str.strip().str.upper()))
-    etf_key_map = dict(zip(etf_df["Symbol"].str.strip(), etf_df["Underlying Key"].str.strip()))
-    valid_etfs = [s for s, t in etf_type_map.items() if t in ("EQUITY", "COMMODITY")]
 
     conn = sqlite3.connect(str(DB_PATH))
+    renames = nse_symbols.load(conn)
     latest_dt = as_of_dt or conn.execute("SELECT MAX(dt) FROM eod_bhav").fetchone()[0]
     if not latest_dt:
         conn.close()
-        raise RuntimeError("eod_bhav table is empty — run daily_scanner_vps.py first.")
+        raise RuntimeError("eod_bhav table is empty — run without --no-fetch to sync from the Data-Recorder API.")
     if as_of_dt is None and not allow_stale:
-        expected_iso = _expected_nse_date().strftime("%Y-%m-%d")
+        expected_iso = expected_dt or _expected_nse_date().strftime("%Y-%m-%d")
         if latest_dt < expected_iso:
             conn.close()
             print(
                 f"🛑 STALE DATA GUARD BLOCKED W3 SCAN: DB latest is {latest_dt}, expected {expected_iso}. "
-                "Run daily_scanner_vps.py first to sync today's NSE Bhavcopy, or pass --allow-stale.",
+                "The Data-Recorder API has not verified the latest session yet; run again later, or pass --allow-stale.",
                 file=sys.stderr,
             )
+            for w in sync_warnings or []:
+                print(f"  - {w}", file=sys.stderr)
             raise SystemExit(2)
 
     dts = [
         r[0]
         for r in conn.execute(
-            "SELECT DISTINCT dt FROM eod_bhav WHERE dt <= ? ORDER BY dt DESC LIMIT 200",
-            (latest_dt,),
+            "SELECT DISTINCT dt FROM eod_bhav WHERE dt <= ? ORDER BY dt DESC LIMIT ?",
+            (latest_dt, LOOKBACK_SESSIONS),
         ).fetchall()
     ]
     if not dts:
         conn.close()
         raise RuntimeError(f"No NSE Bhavcopy data found on or before {latest_dt}.")
     min_dt = min(dts)
-    ph = ",".join("?" for _ in valid_etfs)
+    # ETF master names are today's; an ETF renamed since (NETFSILVER -> SILVERBEES) is found under every old name.
+    etf_syms = nse_symbols.master_symbols(etf_df["Symbol"], ETF_MASTER_PATH, renames)
+    etf_type_map = dict(zip(etf_syms, etf_df["ETF Underlying"].str.strip().str.upper()))
+    etf_key_map = dict(zip(etf_syms, etf_df["Underlying Key"].str.strip()))
+    valid_etfs = {s for s, t in etf_type_map.items() if t in ("EQUITY", "COMMODITY")}
+    query_syms = sorted(valid_etfs | {old for old in renames if nse_symbols.canonical_one(old, "0000", renames) in valid_etfs})
+    ph = ",".join("?" for _ in query_syms)
     df = pd.read_sql_query(
         f"""
         SELECT dt, symbol, series, open, high, low, close, turnover_lacs
@@ -130,11 +143,15 @@ def run_w3_scan(
         ORDER BY symbol, dt
         """,
         conn,
-        params=[min_dt, latest_dt, *valid_etfs],
+        params=[min_dt, latest_dt, *query_syms],
     )
+    df["nse_symbol"] = df["symbol"]
+    df["symbol"] = nse_symbols.canonical(df["symbol"], df["dt"], renames)
+    df = df[df["symbol"].isin(valid_etfs)]
+    df = df.sort_values(["symbol", "dt"], kind="stable").drop_duplicates(["symbol", "dt"], keep="last").reset_index(drop=True)
     has_ca_tbl = conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='corp_actions'").fetchone()
     major_ca_set = (
-        {(r[0], r[1]) for r in conn.execute("SELECT ex_dt, symbol FROM corp_actions WHERE is_major = 1 AND ex_dt >= ? AND ex_dt <= ?", (min_dt, latest_dt)).fetchall()}
+        {(r[0], nse_symbols.canonical_one(r[1], r[0], renames)) for r in conn.execute("SELECT ex_dt, symbol FROM corp_actions WHERE is_major = 1 AND ex_dt >= ? AND ex_dt <= ?", (min_dt, latest_dt)).fetchall()}
         if has_ca_tbl else set()
     )
     conn.close()
@@ -161,9 +178,12 @@ def run_w3_scan(
     print("=" * 88)
     print(f"W3 ZERO-STT DOMESTIC ETF SCANNER (Vol-Target {vol_target_ann*100:.0f}% + EMA50 Exit) | Date: {latest_dt} | Cap: ₹{capital:,.0f}")
     if etf_age_d > 14.0:
-        print(f"⚠️ WARN: Official NSE ETF Master ({ETF_MASTER_PATH.name}) is {etf_age_d:.0f} days old — run daily_scanner_vps.py to refresh!")
+        print(f"⚠️ WARN: Official NSE ETF Master ({ETF_MASTER_PATH.name}) is {etf_age_d:.0f} days old — run without --no-fetch to refresh!")
+    for w in sync_warnings or []:
+        print(f"⚠️ [SYNC] {w}")
     print("=" * 88)
 
+    open_positions = {nse_symbols.canonical_one(k, latest_dt, renames): v for k, v in open_positions.items()}
     if open_positions:
         print("\n[OPEN ETF DAILY EMA50 HEALTH CHECK]")
         tidx = today.set_index("symbol")
@@ -208,7 +228,7 @@ def run_w3_scan(
         tot_wt += wt
         rows.append(
             {
-                "Symbol": r["symbol"],
+                "Symbol": r["nse_symbol"],  # today's NSE name, the one to order
                 "Type": r["etf_type"],
                 "Underlying": r["etf_key"][:22],
                 "Close": round(cls, 2),
@@ -235,8 +255,20 @@ def main() -> None:
     p.add_argument("--open", type=str, default=None, help="Open ETFs for daily EMA50 check, e.g. PHARMABEES:22.5,GOLDBEES:102")
     p.add_argument("--date", type=str, default=None, help="Optional YYYY-MM-DD historical scan date")
     p.add_argument("--allow-stale", action="store_true", help="Override Stale Data safety block")
+    p.add_argument("--no-fetch", action="store_true", help="Skip the Data-Recorder API sync (offline DB inspection)")
     args = p.parse_args()
-    run_w3_scan(capital=args.capital, as_of_dt=args.date, open_positions=_parse_open(args.open), allow_stale=args.allow_stale)
+    sync_warns: list[str] = []
+    expected_dt = None
+    if not args.no_fetch:
+        DB_PATH.parent.mkdir(parents=True, exist_ok=True)
+        conn = sqlite3.connect(str(DB_PATH))
+        ensure_tables(conn)
+        sync_warns, expected_dt = sync_from_api(conn)
+        conn.close()
+    run_w3_scan(
+        capital=args.capital, as_of_dt=args.date, open_positions=_parse_open(args.open),
+        allow_stale=args.allow_stale, expected_dt=expected_dt, sync_warnings=sync_warns,
+    )
 
 
 if __name__ == "__main__":

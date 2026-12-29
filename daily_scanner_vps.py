@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
 """Production Daily EOD Scanner for Small VPS (NSE Cash Delivery — Zero F&O Trading).
 
-Strategy: Champion v2 (U5 — 100% Holiday-Clean 909-Day Strict-Partial Audit: PF 3.18 / DD -4.29%)
+Strategy: Engine #1 — Champion v3 (U5 entry/exit rules + Amihud stealth-absorption filter <= 1.0x)
 - Universe: Pure Non-F&O Cash Midcaps (>=₹25 Cr, ATR 1.5-5.5%, Deliv% >= 38%) + #1 Gold/Silver ETF (0% STT).
-- Automatically downloads today's NSE Cash Bhavcopy + F&O Bhavcopy (with DATE1 / TradDt holiday-duplicate guards) + Official NSE Corporate Actions.
+- Layer 5 (v3): |1d Return| / Turnover_Cr at most 1.0x its median of the previous 20 sessions.
+- Data: cash bhavcopy, F&O futures and corporate actions from the Data-Recorder API (DATA_API_URL,
+  DATA_API_TOKEN), only up to its verified `ready_for` day; the NSE ETF master is refreshed weekly from NSE.
 - Computes Market Breadth Regime (GREEN / YELLOW / RED) + Intra-day & Open-Position 30d Correlation Guard (<=0.55).
 - Enforces EXACT backtest Portfolio Caps:
   * Max Simultaneous Positions (auto: 3 for <₹75k, 4 for ₹1L, 5 conservative, 6 for ₹5L; override via --max-pos)
@@ -17,7 +19,8 @@ Strategy: Champion v2 (U5 — 100% Holiday-Clean 909-Day Strict-Partial Audit: P
   * Book 50% & Hard BE Lock: Entry + 2.2 * ATR14 (book 50% qty & move Broker HARD SL to Entry + 0.6%)
   * Target Limit (remaining 50%): Entry + 5.5 * ATR14 | Max Hold: 50 Trading Days
 
-Usage on VPS (cron at 18:30 IST Mon-Fri):
+Usage on VPS (cron at 19:15 IST every day, after the Data-Recorder EOD run at 18:45; again at 20:30):
+  export DATA_API_URL=http://10.0.0.1:8787 DATA_API_TOKEN=...   # in the cron environment, never in code
   python3 daily_scanner_vps.py --capital 100000
   python3 daily_scanner_vps.py --capital 100000 --open RAYMOND:617:40,GOLDBEES:102:200
   python3 daily_scanner_vps.py --capital 100000 --free-cash 45000 --open RAYMOND:617,GOLDBEES:102
@@ -28,10 +31,8 @@ Usage on VPS (cron at 18:30 IST Mon-Fri):
 from __future__ import annotations
 
 import argparse
-import csv
-import io
+import os
 import sqlite3
-import zipfile
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 import sys
@@ -41,17 +42,28 @@ import numpy as np
 import pandas as pd
 import requests
 
+import nse_symbols
+
 BASE_DIR = Path(__file__).resolve().parent
-DB_PATH = BASE_DIR / "data" / "trading.db"
+DB_PATH = Path(os.environ.get("TRADING_DB_PATH") or BASE_DIR / "data" / "trading.db")
 ETF_MASTER_PATH = BASE_DIR / "data" / "eq_etfseclist.csv"
 IST = timezone(timedelta(hours=5, minutes=30))
 ETF_REFRESH_MAX_AGE_DAYS = 7
 FO_MAX_LAG_DAYS_LIVE = 7
 
-CASH_URL = "https://nsearchives.nseindia.com/products/content/sec_bhavdata_full_{ddmmyyyy}.csv"
-FO_URL = "https://nsearchives.nseindia.com/content/fo/BhavCopy_NSE_FO_0_0_0_{yyyymmdd}_F_0000.csv.zip"
+# Data-Recorder API (cash bhavcopy, F&O futures, corporate actions). The token comes from the environment only.
+API_URL = os.environ.get("DATA_API_URL", "http://127.0.0.1:8787").rstrip("/")
+API_TOKEN = os.environ.get("DATA_API_TOKEN", "").strip()
+API_PAGE_ROWS = 50_000
+BOOTSTRAP_CAL_DAYS = 640  # fresh DB: > LOOKBACK_SESSIONS trading days
+# Sessions loaded per scan: EMA50 started 400 sessions back equals the backtest's full-history EMA50 to
+# about 1e-7, so a borderline Close vs EMA never decides differently than in the backtest.
+LOOKBACK_SESSIONS = 400
+OVERLAP_CAL_DAYS = 10  # every run replaces the last 10 calendar days
 ETF_URL = "https://nsearchives.nseindia.com/content/equities/eq_etfseclist.csv"
-CA_URL = "https://www.nseindia.com/api/corporates-corporateActions?index=equities&from_date={from_d}&to_date={to_d}"
+# Champion v3 layer 5: Amihud illiquidity |1d return| / turnover (Cr) at most this multiple of its median over
+# the previous 20 sessions (big delivery absorbed without moving the price).
+AMIHUD_MAX = 1.0
 MAJOR_CA_KEYS = ("bonus", "split", "sub-division", "rights", "special", "demerg", "arrangement", "consolidation", "capital reduction")
 HEADERS = {
     "User-Agent": (
@@ -64,7 +76,7 @@ HEADERS = {
 
 
 def _default_max_pos(capital: float, conservative: bool = False) -> int:
-    """Exact max simultaneous position cap matching backtest_champion_v2_u5.py."""
+    """Exact max simultaneous position cap matching backtest_champion_v3.py."""
     if capital < 75_000.0:
         return 3
     if capital < 250_000.0:
@@ -84,26 +96,6 @@ def _expected_nse_date(now_ist: datetime | None = None) -> date:
     if now.hour < 16:
         d = d - timedelta(days=3 if d.weekday() == 0 else 1)
     return d
-
-
-def _f(v: str) -> float | None:
-    v = (v or "").strip()
-    if not v or v == "-":
-        return None
-    try:
-        return float(v)
-    except ValueError:
-        return None
-
-
-def _i(v: str) -> int | None:
-    v = (v or "").strip()
-    if not v or v == "-":
-        return None
-    try:
-        return int(float(v))
-    except ValueError:
-        return None
 
 
 def ensure_tables(conn: sqlite3.Connection) -> None:
@@ -143,150 +135,109 @@ def ensure_tables(conn: sqlite3.Connection) -> None:
     conn.commit()
 
 
-def sync_recent_days(conn: sqlite3.Connection, lookback_days: int = 7) -> list[str]:
-    """Fetch missing NSE Cash, F&O Bhavcopy, and weekly ETF Master into SQLite.
+def _api_rows(session: requests.Session, path: str, params: dict, cursor: dict[str, str]):
+    """Every row of one cursor-paged Data-Recorder endpoint."""
+    params = dict(params, limit=API_PAGE_ROWS)
+    while True:
+        r = session.get(API_URL + path, params=params, timeout=120)
+        if r.status_code != 200:
+            raise RuntimeError(f"{path}: HTTP {r.status_code} {r.text[:200]}")
+        body = r.json()
+        yield from body["rows"]
+        if body["count"] < params["limit"]:
+            return
+        for name, key in cursor.items():
+            params[name] = body["next_after"][key]
 
-    FAIL-LOUD DESIGN: Never silently swallows network/HTTP/parse errors.
-    Returns a list of human-readable warning/error strings to surface in the report & Telegram.
+
+def sync_from_api(conn: sqlite3.Connection) -> tuple[list[str], str | None]:
+    """Refresh cash bhavcopy, F&O futures and corporate actions in SQLite from the Data-Recorder API.
+
+    Reads /v1/eod/health first and stores data only up to its `ready_for` day (cash, F&O and corporate
+    actions all verified). A fresh database gets the last BOOTSTRAP_CAL_DAYS calendar days; later runs
+    replace the last OVERLAP_CAL_DAYS days, so a corrected day is picked up. Returns the warnings to show
+    and the latest closed NSE trading day (`latest_trading_day`), or None when the API could not be read.
+
+    FAIL-LOUD DESIGN: every API problem becomes a warning, and the stale-data guard then blocks the scan.
     """
-    from concurrent.futures import ThreadPoolExecutor
-
     warnings_out: list[str] = []
-    existing_cash = {r[0] for r in conn.execute("SELECT DISTINCT dt FROM eod_bhav").fetchall()}
-    existing_fo = {r[0] for r in conn.execute("SELECT DISTINCT dt FROM fo_fut").fetchall()}
+    if not API_TOKEN:
+        msg = "DATA_API_TOKEN is not set; cannot read the Data-Recorder API"
+        print(f"[SYNC ERROR] {msg}", file=sys.stderr)
+        warnings_out.append(msg)
+        return warnings_out, None
+    session = requests.Session()
+    session.headers["Authorization"] = f"Bearer {API_TOKEN}"
+    try:
+        r = session.get(API_URL + "/v1/eod/health", timeout=30)
+        if r.status_code != 200:
+            raise RuntimeError(f"/v1/eod/health: HTTP {r.status_code} {r.text[:200]}")
+        health = r.json()
+        latest_trading_day, ready_for = health["latest_trading_day"], health["ready_for"]
+        if not health["ready"]:
+            warnings_out.append(
+                f"API EOD data not ready: ready_for={ready_for}, latest_trading_day={latest_trading_day}, "
+                f"status={health['status']}"
+            )
+        if not ready_for:
+            return warnings_out, latest_trading_day
 
-    cash_lookback = 190 if len(existing_cash) < 120 else lookback_days
-    if cash_lookback > lookback_days:
-        print(f"[BOOTSTRAP] Fresh DB ({len(existing_cash)} days) — fetching last {cash_lookback} calendar days of NSE Cash Bhavcopy...")
+        have = conn.execute("SELECT MAX(dt) FROM eod_bhav").fetchone()[0]
+        end = date.fromisoformat(ready_for)
+        start = (date.fromisoformat(have) - timedelta(days=OVERLAP_CAL_DAYS)) if have else (
+            end - timedelta(days=BOOTSTRAP_CAL_DAYS)
+        )
+        window = {"start": start.isoformat(), "end": ready_for}
+        cash = [
+            (r["trade_date"], r["symbol"], r["series"], r["prev_close"], r["open"], r["high"], r["low"],
+             r["close"], r["avg_price"], r["tot_vol"], r["turnover_lacs"], r["no_of_trades"], r["deliv_qty"],
+             r["deliv_pct"])
+            for r in _api_rows(session, "/v1/eod", window,
+                               {"after_date": "trade_date", "after_symbol": "symbol", "after_series": "series"})
+        ]
+        futures = [
+            (r["trade_date"], r["symbol"], r["inst_type"], r["near_expiry"], r["dte"], r["near_close"],
+             r["underlying_close"] or 0.0, r["basis_pct"] or 0.0, r["near_oi"], r["near_oi_change"] or 0,
+             r["total_oi"], r["total_oi_change"] or 0, r["rollover_pct"])
+            for r in _api_rows(session, "/v1/fo/futures", window,
+                               {"after_date": "trade_date", "after_symbol": "symbol", "after_inst_type": "inst_type"})
+        ]
+        actions = [
+            (r["ex_date"], r["symbol"], r["series"] or "", r["subject"],
+             1 if any(k in r["subject"].lower() for k in MAJOR_CA_KEYS) else 0)
+            for r in _api_rows(session, "/v1/corp-actions", {"start": window["start"]},
+                               {"after_date": "ex_date", "after_symbol": "symbol", "after_subject": "subject"})
+        ]
+    except (requests.RequestException, RuntimeError, KeyError, ValueError) as exc:
+        msg = f"Data-Recorder API sync failed: {type(exc).__name__}: {exc}"
+        print(f"[SYNC ERROR] {msg}", file=sys.stderr)
+        warnings_out.append(msg)
+        return warnings_out, None
 
-    today = datetime.now(IST).date()
-    cash_dates = [
-        today - timedelta(days=o)
-        for o in range(cash_lookback, -1, -1)
-        if (today - timedelta(days=o)).weekday() < 5
-        and (today - timedelta(days=o)).strftime("%Y-%m-%d") not in existing_cash
-    ]
-    fo_dates = [
-        today - timedelta(days=o)
-        for o in range(lookback_days, -1, -1)
-        if (today - timedelta(days=o)).weekday() < 5
-        and (today - timedelta(days=o)).strftime("%Y-%m-%d") not in existing_fo
-    ]
+    with conn:  # one transaction: the old rows of the window stay until the new ones are in
+        conn.execute("DELETE FROM eod_bhav WHERE dt >= ? AND dt <= ?", (window["start"], ready_for))
+        conn.executemany("INSERT INTO eod_bhav VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)", cash)
+        conn.execute("DELETE FROM fo_fut WHERE dt >= ? AND dt <= ?", (window["start"], ready_for))
+        conn.executemany("INSERT INTO fo_fut VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)", futures)
+        conn.execute("DELETE FROM corp_actions WHERE ex_dt >= ?", (window["start"],))
+        conn.executemany("INSERT OR REPLACE INTO corp_actions VALUES (?,?,?,?,?)", actions)
+    warnings_out += nse_symbols.refresh(conn)
+    for old, new, day in nse_symbols.detect(conn):
+        print(f"[SYNC] NSE rename not in NSE's list, found from prices: {old} -> {new} ({day})")
+    with conn:  # NSE lists old actions under the newest name; keep a copy under the name of the ex-date too
+        conn.executemany("INSERT OR IGNORE INTO corp_actions VALUES (?,?,?,?,?)", nse_symbols.orphan_corporate_actions(conn))
+    print(
+        f"[SYNC] Data-Recorder API {window['start']}..{ready_for}: {len(cash):,} cash rows, "
+        f"{len(futures):,} futures, {len(actions):,} corporate actions"
+    )
+    warnings_out += refresh_etf_master()
+    return warnings_out, latest_trading_day
 
-    def _fetch_cash(d: date) -> tuple[str, list[tuple], str | None]:
-        iso = d.strftime("%Y-%m-%d")
-        url = CASH_URL.format(ddmmyyyy=d.strftime("%d%m%Y"))
-        try:
-            r = requests.get(url, headers=HEADERS, timeout=15)
-            if r.status_code == 404:
-                return iso, [], None  # Normal on NSE public holidays or before EOD upload
-            if r.status_code != 200:
-                return iso, [], f"Cash Bhavcopy {iso}: HTTP {r.status_code}"
-            if "SYMBOL" not in r.text[:250]:
-                return iso, [], f"Cash Bhavcopy {iso}: unexpected response body (NSE block/HTML?)"
-            rows = []
-            for raw in csv.DictReader(io.StringIO(r.text)):
-                row = {k.strip(): (v.strip() if v else "") for k, v in raw.items() if k}
-                d1 = row.get("DATE1", "").strip()
-                if d1:
-                    try:
-                        if datetime.strptime(d1, "%d-%b-%Y").date() != d:
-                            return iso, [], None  # NSE holiday duplicate file -> safely ignore!
-                    except ValueError:
-                        if d1.upper() != d.strftime("%d-%b-%Y").upper():
-                            return iso, [], None
-                if row.get("SERIES") not in ("EQ", "BE"):
-                    continue
-                rows.append(
-                    (
-                        iso, row["SYMBOL"], row["SERIES"],
-                        _f(row.get("PREV_CLOSE")), _f(row.get("OPEN_PRICE")),
-                        _f(row.get("HIGH_PRICE")), _f(row.get("LOW_PRICE")),
-                        _f(row.get("CLOSE_PRICE")), _f(row.get("AVG_PRICE")),
-                        _i(row.get("TTL_TRD_QNTY")), _f(row.get("TURNOVER_LACS")),
-                        _i(row.get("NO_OF_TRADES")), _i(row.get("DELIV_QTY")),
-                        _f(row.get("DELIV_PER")),
-                    )
-                )
-            return iso, rows, None
-        except Exception as exc:
-            return iso, [], f"Cash Bhavcopy {iso}: {type(exc).__name__}: {exc}"
 
-    if cash_dates:
-        with ThreadPoolExecutor(max_workers=8) as ex:
-            for iso, rows, err in ex.map(_fetch_cash, cash_dates):
-                if err:
-                    print(f"[SYNC ERROR] {err}", file=sys.stderr)
-                    warnings_out.append(err)
-                elif rows:
-                    conn.executemany(
-                        "INSERT OR REPLACE INTO eod_bhav VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                        rows,
-                    )
-                    print(f"[SYNC] Cash Bhavcopy {iso}: {len(rows)} rows")
-        conn.commit()
-
-    # F&O Bhavcopy (ONLY needed for latest days to exclude active F&O stocks accurately!)
-    for d in fo_dates:
-        iso = d.strftime("%Y-%m-%d")
-        url = FO_URL.format(yyyymmdd=d.strftime("%Y%m%d"))
-        try:
-            r = requests.get(url, headers=HEADERS, timeout=15)
-            if r.status_code == 404:
-                continue  # Normal on NSE holiday or pre-upload
-            if r.status_code != 200 or len(r.content) <= 500:
-                msg = f"F&O Bhavcopy {iso}: HTTP {r.status_code} (len={len(r.content)})"
-                print(f"[SYNC ERROR] {msg}", file=sys.stderr)
-                warnings_out.append(msg)
-                continue
-            zf = zipfile.ZipFile(io.BytesIO(r.content))
-            grouped: dict[str, list[tuple]] = {}
-            holiday_mismatch = False
-            with zf.open(zf.namelist()[0]) as f:
-                for row in csv.DictReader(io.TextIOWrapper(f, encoding="utf-8", errors="ignore")):
-                    td = (row.get("TradDt") or "").strip()[:10]
-                    if td and td != iso:
-                        holiday_mismatch = True
-                        break
-                    itp = (row.get("FinInstrmTp") or "").strip()
-                    if itp not in ("STF", "IDF"):
-                        continue
-                    sym = (row.get("TckrSymb") or "").strip()
-                    exp = (row.get("XpryDt") or "").strip()[:10]
-                    grouped.setdefault(sym, []).append(
-                        (exp, itp, _f(row.get("ClsPric")) or 0.0, _f(row.get("UndrlygPric")) or 0.0,
-                         _i(row.get("OpnIntrst")) or 0, _i(row.get("ChngInOpnIntrst")) or 0)
-                    )
-            if holiday_mismatch:
-                continue
-            out = []
-            dt_obj = datetime.strptime(iso, "%Y-%m-%d")
-            for sym, legs in grouped.items():
-                legs.sort(key=lambda x: x[0])
-                exp, itp, nc, sc, noi, noic = legs[0]
-                dte = (datetime.strptime(exp, "%Y-%m-%d") - dt_obj).days
-                toi = sum(x[4] for x in legs)
-                toic = sum(x[5] for x in legs)
-                roll = (sum(x[4] for x in legs[1:]) / toi * 100.0) if toi > 0 else 0.0
-                basis = ((nc - sc) / sc * 100.0) if sc > 0 else 0.0
-                out.append((iso, sym, itp, exp, dte, nc, sc, round(basis, 4), noi, noic, toi, toic, round(roll, 2)))
-            if out:
-                conn.executemany(
-                    "INSERT OR REPLACE INTO fo_fut VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                    out,
-                )
-                conn.commit()
-                print(f"[SYNC] F&O Exclusion List {iso}: {len(out)} symbols")
-            else:
-                msg = f"F&O Bhavcopy {iso}: parsed 0 STF/IDF rows (schema changed?)"
-                print(f"[SYNC ERROR] {msg}", file=sys.stderr)
-                warnings_out.append(msg)
-        except Exception as exc:
-            msg = f"F&O Bhavcopy {iso}: {type(exc).__name__}: {exc}"
-            print(f"[SYNC ERROR] {msg}", file=sys.stderr)
-            warnings_out.append(msg)
-
-    # Auto-refresh Official NSE ETF Master every 7 days (atomic write so existing file is never corrupted!)
+def refresh_etf_master() -> list[str]:
+    """Refresh the official NSE ETF master every ETF_REFRESH_MAX_AGE_DAYS days (the API has no ETF list).
+    The file is written atomically, so a failed download never damages the cached copy."""
+    warnings_out: list[str] = []
     etf_needs_refresh = not ETF_MASTER_PATH.exists()
     etf_age_days = 0.0
     if not etf_needs_refresh:
@@ -310,43 +261,6 @@ def sync_recent_days(conn: sqlite3.Connection, lookback_days: int = 7) -> list[s
             msg = f"ETF Master refresh failed: {type(exc).__name__}: {exc}; using cached copy ({etf_age_days:.0f}d old)"
             print(f"[SYNC WARN] {msg}", file=sys.stderr)
             warnings_out.append(msg)
-
-    # Sync Official NSE Corporate Actions (Bonus, Split, Special Dividend, Rights, Demerger)
-    ca_count = conn.execute("SELECT COUNT(*) FROM corp_actions").fetchone()[0]
-    ca_back = 200 if ca_count == 0 else 45
-    ca_from = (today - timedelta(days=ca_back)).strftime("%d-%m-%Y")
-    ca_to = (today + timedelta(days=15)).strftime("%d-%m-%Y")
-    try:
-        r_ca = requests.get(CA_URL.format(from_d=ca_from, to_d=ca_to), headers=HEADERS, timeout=20)
-        if r_ca.status_code == 200:
-            ca_rows = []
-            for item in r_ca.json():
-                sym = (item.get("symbol") or "").strip().upper()
-                ex_raw = (item.get("exDate") or "").strip()
-                ser = (item.get("series") or "").strip().upper()
-                subj = (item.get("subject") or "").strip()
-                if not sym or not ex_raw or ex_raw == "-":
-                    continue
-                try:
-                    ex_iso = datetime.strptime(ex_raw, "%d-%b-%Y").strftime("%Y-%m-%d")
-                except ValueError:
-                    continue
-                is_maj = 1 if any(k in subj.lower() for k in MAJOR_CA_KEYS) else 0
-                ca_rows.append((ex_iso, sym, ser, subj, is_maj))
-            if ca_rows:
-                conn.executemany("INSERT OR REPLACE INTO corp_actions VALUES (?,?,?,?,?)", ca_rows)
-                conn.commit()
-                maj_n = sum(x[4] for x in ca_rows)
-                print(f"[SYNC] Official NSE Corporate Actions ({ca_from}..{ca_to}): {len(ca_rows)} total ({maj_n} major)")
-        else:
-            msg = f"NSE Corporate Actions sync failed: HTTP {r_ca.status_code}"
-            print(f"[SYNC WARN] {msg}", file=sys.stderr)
-            warnings_out.append(msg)
-    except Exception as exc:
-        msg = f"NSE Corporate Actions sync failed: {type(exc).__name__}: {exc}"
-        print(f"[SYNC WARN] {msg}", file=sys.stderr)
-        warnings_out.append(msg)
-
     return warnings_out
 
 
@@ -362,6 +276,7 @@ def run_daily_scan(
     live_mode: bool = False,
     max_pos: int | None = None,
     free_cash: float | None = None,
+    expected_dt: str | None = None,
 ) -> None:
     norm_open: dict[str, tuple[float, int | None]] = {}
     for k, v in (open_positions or {}).items():
@@ -377,21 +292,28 @@ def run_daily_scan(
 
     conn = sqlite3.connect(str(DB_PATH))
     ensure_tables(conn)
-    # Load last ~200 trading days for exact EMA50 convergence, ATR14, 120d High, and 30d correlation
+    # One name per security: rows, F&O list, corporate actions and ETF master all use the newest NSE name, so a
+    # rename never breaks indicators, a held position or a corporate-action match (see nse_symbols.py).
+    renames = nse_symbols.load(conn)
+    if not renames:
+        sync_warnings.append("NSE symbol-change list missing: renamed securities have split histories (run without --no-fetch)")
+    # Load the last LOOKBACK_SESSIONS trading days for exact EMA50 convergence, ATR14, 120d High, 30d correlation
     latest_dt = as_of_dt or conn.execute("SELECT MAX(dt) FROM eod_bhav").fetchone()[0]
     if not latest_dt:
         conn.close()
-        raise RuntimeError("eod_bhav table is empty — run without --no-fetch to download NSE Bhavcopy.")
+        raise RuntimeError("eod_bhav table is empty — run without --no-fetch to sync from the Data-Recorder API.")
 
     # GUARD #4: Live Cash Bhavcopy Freshness Check — NEVER silently trade yesterday's stale data!
     if live_mode and as_of_dt is None:
-        expected_iso = _expected_nse_date().strftime("%Y-%m-%d")
+        # The API's latest closed NSE trading day knows holidays and weekend sessions; the weekday rule is
+        # only the fallback when the API could not be read.
+        expected_iso = expected_dt or _expected_nse_date().strftime("%Y-%m-%d")
         if latest_dt < expected_iso:
             conn.close()
             alert = [
                 "=" * 88,
                 f"🛑 STALE DATA GUARD BLOCKED SCAN | DB Latest: {latest_dt} | Expected: {expected_iso}",
-                "Today's NSE Cash Bhavcopy is NOT in SQLite (NSE holiday, delayed upload, or download failed).",
+                "The latest NSE session is NOT in SQLite (Data-Recorder API not ready, unreachable, or sync failed).",
                 "Refusing to generate Buy orders on OLD data! Pass --allow-stale ONLY if you intentionally want to view old data.",
             ]
             if sync_warnings:
@@ -409,8 +331,8 @@ def run_daily_scan(
     dts = [
         r[0]
         for r in conn.execute(
-            "SELECT DISTINCT dt FROM eod_bhav WHERE dt <= ? ORDER BY dt DESC LIMIT 200",
-            (latest_dt,),
+            "SELECT DISTINCT dt FROM eod_bhav WHERE dt <= ? ORDER BY dt DESC LIMIT ?",
+            (latest_dt, LOOKBACK_SESSIONS),
         ).fetchall()
     ]
     if not dts:
@@ -431,6 +353,9 @@ def run_daily_scan(
         conn,
         params=(min_dt, latest_dt),
     )
+    df["nse_symbol"] = df["symbol"]  # the name on that day, as NSE trades it
+    df["symbol"] = nse_symbols.canonical(df["symbol"], df["dt"], renames)
+    df = df.sort_values(["symbol", "dt"], kind="stable").drop_duplicates(["symbol", "dt"], keep="last").reset_index(drop=True)
 
     # Load Official NSE Major Corporate Actions (Bonus, Split, Special Dividend, Rights, Demerger)
     up_end = (date.fromisoformat(latest_dt) + timedelta(days=7)).strftime("%Y-%m-%d")
@@ -441,6 +366,7 @@ def run_daily_scan(
     major_ca_map: dict[tuple[str, str], str] = {}
     upcoming_ca_map: dict[str, list[tuple[str, str]]] = {}
     for ex_dt, csym, csubj in ca_rows:
+        csym = nse_symbols.canonical_one(csym, ex_dt, renames)
         if ex_dt <= latest_dt:
             major_ca_map[(ex_dt, csym)] = csubj
         else:
@@ -467,7 +393,7 @@ def run_daily_scan(
             raise SystemExit(2)
         sync_warnings.append(f"F&O Exclusion List lag: using {fo_dt} for Cash {latest_dt} ({fo_lag_days}d behind)")
     fo_syms = {
-        r[0]
+        nse_symbols.canonical_one(r[0], fo_dt, renames)
         for r in conn.execute(
             "SELECT DISTINCT symbol FROM fo_fut WHERE dt = ? AND inst_type = 'STF'",
             (fo_dt,),
@@ -480,8 +406,10 @@ def run_daily_scan(
         raise RuntimeError(f"Missing official NSE ETF master file: {ETF_MASTER_PATH}. Run without --no-fetch to download it.")
     etf_df = pd.read_csv(ETF_MASTER_PATH)
     etf_df.columns = [c.strip() for c in etf_df.columns]
-    etf_type_map = dict(zip(etf_df["Symbol"].str.strip(), etf_df["ETF Underlying"].str.strip().str.upper()))
-    etf_key_map = dict(zip(etf_df["Symbol"].str.strip(), etf_df["Underlying Key"].str.strip()))
+    etf_syms = nse_symbols.master_symbols(etf_df["Symbol"], ETF_MASTER_PATH, renames)
+    etf_type_map = dict(zip(etf_syms, etf_df["ETF Underlying"].str.strip().str.upper()))
+    etf_key_map = dict(zip(etf_syms, etf_df["Underlying Key"].str.strip()))
+    open_positions_map = {nse_symbols.canonical_one(k, latest_dt, renames): v for k, v in open_positions_map.items()}
 
     # In NSE BE (Trade-to-Trade) series, 100% of traded volume is mandatory delivery (Bhavcopy leaves DELIV_PER as '-').
     df["deliv_pct"] = np.where((df["series"] == "BE") & (df["deliv_pct"].isna() | (df["deliv_pct"] <= 0)), 100.0, df["deliv_pct"].fillna(0.0))
@@ -517,6 +445,9 @@ def run_daily_scan(
     df["dist_hi120"] = df["close"] / df["high_120d"] - 1.0
     df["deliv_ratio"] = df["deliv_val_lacs"] / df["avg_deliv_20d"].replace(0, np.nan)
     df["trdsz_ratio"] = df["avg_trdsz"] / df["avg_trdsz_20d"].replace(0, np.nan)
+    df["amihud"] = df["ret_1d"].abs() / (df["turnover_lacs"] / 100.0).replace(0, np.nan)
+    df["amihud_med_20d"] = g["amihud"].transform(lambda s: s.shift(1).rolling(20, min_periods=15).median())
+    df["amihud_ratio"] = df["amihud"] / df["amihud_med_20d"].replace(0, np.nan)
     rng = (df["high"] - df["low"]).replace(0, np.nan)
     df["close_pos"] = (df["close"] - df["low"]) / rng
     df["upper_wick"] = (df["high"] - np.maximum(df["open"], df["close"])) / rng
@@ -529,7 +460,7 @@ def run_daily_scan(
     regime = "GREEN" if b20 >= 0.50 else ("YELLOW" if b20 >= 0.35 else "RED")
     gate_open = (regime == "GREEN") and (b50 >= 0.45)
 
-    # Compute deployed value, total equity, free cash, and open ETF counts (100% synced with backtest_champion_v2_u5.py)
+    # Compute deployed value, total equity, free cash, and open ETF counts (100% synced with backtest_champion_v3.py)
     today_all_idx = today_all.set_index("symbol")
     deployed_val = 0.0
     all_have_qty = bool(open_positions_map) and all(q is not None for _, q in open_positions_map.values())
@@ -582,7 +513,7 @@ def run_daily_scan(
     mode_lbl = f" | Risk {eff_risk*100:.2f}%"
     if half_risk:
         mode_lbl += " (HALF-RISK)"
-    lines.append(f"NSE DAILY CASH SCANNER — Champion v2 (U5: PF 3.18 / DD -4.29%) | Date: {latest_dt} | Cap: ₹{tot_eq:,.0f}{mode_lbl}")
+    lines.append(f"NSE DAILY CASH SCANNER — Champion v3 (U5 + Amihud <= {AMIHUD_MAX:.1f}x) | Date: {latest_dt} | Cap: ₹{tot_eq:,.0f}{mode_lbl}")
     lines.append(
         f"Portfolio -> Open Slots: {len(open_positions_map)}/{max_pos_eff} ({slots_left} free) | "
         f"Free Cash: ₹{avail_cash:,.0f} [{cash_note}]"
@@ -676,6 +607,7 @@ def run_daily_scan(
         & (today["deliv_ratio"] <= 4.00)  # Block-Deal / Climax Cap
         & (today["trdsz_ratio"] >= 1.25)
         & (today["dist_hi120"] >= -0.20)  # B5: Avoid deep overhead supply (>20% below 6M high)
+        & (today["amihud_ratio"] <= AMIHUD_MAX)  # v3: Stealth absorption (price quiet despite heavy turnover)
     ].copy()
 
     # 1. Pure Non-F&O Cash Midcaps
@@ -790,7 +722,7 @@ def run_daily_scan(
             note += f" | ⚠️ CA {nxt_dt} ({nxt_sub[:18]})"
         out_rows.append(
             {
-                "Symbol": sym,
+                "Symbol": str(r["nse_symbol"]),  # today's NSE name, the one to order
                 "Type": r["type"],
                 "Close": round(cls, 2),
                 "ATR%": round(float(r["atr_pct"]) * 100, 2),
@@ -820,7 +752,7 @@ def run_daily_scan(
     )
     lines.append(pd.DataFrame(out_rows).to_string(index=False))
     lines.append(f"Remaining Free Cash after these orders: ₹{rem_cash:,.0f} (keep in LIQUIDBEES / LIQUIDCASE)")
-    lines.append("\nExecution Rules for Tomorrow (Champion v2 U5 — Clean 909-Day + Upstox 1-Min Verified):")
+    lines.append("\nExecution Rules for Tomorrow (Champion v3):")
     lines.append("  1. Entry: 09:30 AM Marketable Limit Buy (LTP+0.10%, <=MaxBuy). Skip if >8x news/circuit frenzy spike.")
     lines.append("  2. Pre-Buy Check: No Qtr Result/Board Meeting in next 3 days, Circuit >= 10%, Spread <= 0.15%.")
     lines.append("  3. On Fill: Immediately place Broker Hard SL-Limit at Hard_SL (Limit 0.3% below trigger).")
@@ -894,7 +826,7 @@ def main() -> None:
     p.add_argument("--conservative", action="store_true", help="Ultra-safe 1.1% risk / 25% cap mode (instead of default U5 1.6% / 28%)")
     p.add_argument("--half-risk", action="store_true", help="Drawdown throttle: cut risk 50% after 2 consecutive losses or >2% DD")
     p.add_argument("--open", type=str, default=None, help="Open positions, e.g. RAYMOND:617:40,GOLDBEES:102:200 (QTY optional)")
-    p.add_argument("--no-fetch", action="store_true", help="Skip downloading new NSE files (offline DB inspection)")
+    p.add_argument("--no-fetch", action="store_true", help="Skip the Data-Recorder API sync (offline DB inspection)")
     p.add_argument("--allow-stale", action="store_true", help="Override Stale Cash / Stale F&O safety blocks (use with caution)")
     p.add_argument("--date", type=str, default=None, help="Optional YYYY-MM-DD historical scan date")
     args = p.parse_args()
@@ -911,8 +843,9 @@ def main() -> None:
     conn = sqlite3.connect(str(DB_PATH))
     ensure_tables(conn)
     sync_warns: list[str] = []
+    expected_dt = None
     if not args.no_fetch:
-        sync_warns = sync_recent_days(conn, lookback_days=5)
+        sync_warns, expected_dt = sync_from_api(conn)
     conn.close()
 
     run_daily_scan(
@@ -927,6 +860,7 @@ def main() -> None:
         live_mode=(not args.no_fetch and args.date is None),
         max_pos=args.max_pos,
         free_cash=args.free_cash,
+        expected_dt=expected_dt,
     )
 
 
