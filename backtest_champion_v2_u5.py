@@ -22,10 +22,25 @@ import numpy as np
 import pandas as pd
 
 BASE_DIR = Path(__file__).resolve().parent
-DB_PATH = BASE_DIR / "data" / "trading.db"
+UPSTOX_DB_PATH = BASE_DIR / "data" / "trading_upstox.db"
+LEGACY_DB_PATH = BASE_DIR / "data" / "trading.db"
+DB_PATH = UPSTOX_DB_PATH if (UPSTOX_DB_PATH.exists() or not LEGACY_DB_PATH.exists()) else LEGACY_DB_PATH
 ETF_MASTER_PATH = BASE_DIR / "data" / "eq_etfseclist.csv"
 TRADES_OUT_PATH = BASE_DIR / "data" / "champion_v2_u5_trades.csv"
 INTL_PAT = "MON100|MAFANG|HNGSNGBEES|MASPTOP50|MONQ50|MAHKTECH|EBBETF"
+REAL_LIQ_YR = {
+    "2019": 0.0550, "2020": 0.0350, "2021": 0.0325, "2022": 0.0460,
+    "2023": 0.0645, "2024": 0.0650, "2025": 0.0585, "2026": 0.0550,
+}
+
+
+def _daily_liq_rate(liq_rate: float, dt: str) -> float:
+    """Return daily LiquidBees interest rate; pass liq_rate < 0 for real annual historical yields."""
+    if liq_rate == 0.0:
+        return 0.0
+    if liq_rate < 0.0:
+        return REAL_LIQ_YR.get(dt[:4], 0.055) / 250.0
+    return liq_rate / 250.0
 
 
 def calc_exact_charges(buy_val: float, sell_val: float, is_intraday: bool, inst_class: str) -> float:
@@ -53,7 +68,7 @@ def calc_exact_charges(buy_val: float, sell_val: float, is_intraday: bool, inst_
 
 
 def audit_database(conn: sqlite3.Connection) -> None:
-    print("=== 1. DATABASE INTEGRITY AUDIT ===")
+    print(f"=== 1. DATABASE INTEGRITY AUDIT ({DB_PATH.name}) ===")
     dts = [r[0] for r in conn.execute("SELECT DISTINCT dt FROM eod_bhav WHERE series='EQ' ORDER BY dt").fetchall()]
     top5 = pd.read_sql_query(
         "SELECT dt, symbol, close, vol FROM eod_bhav WHERE series='EQ' "
@@ -71,12 +86,21 @@ def audit_database(conn: sqlite3.Connection) -> None:
     print(f"  eod_bhav : {len(dts)} EQ dates ({dts[0]} .. {dts[-1]}) | Holiday Dupes: {len(rem_dups)} | Weekend Special Sessions: {len(wknd)}")
     print(f"  Data QA  : Bad OHLC={bad_ohlc} | Bad Deliv%={bad_deliv} | Bad VWAP={bad_vwap}")
     print(f"  fo_fut   : {fo_dts[0]} dates ({fo_dts[1]} .. {fo_dts[2]})")
-    for tbl in ("angel_1m", "upstox_1m"):
-        tot, b_o, b_h = conn.execute(
-            f"SELECT COUNT(*), SUM(CASE WHEN open<=0 OR high<low OR close<=0 THEN 1 ELSE 0 END), "
-            f"SUM(CASE WHEN hhmm<'09:15' OR hhmm>'15:29' THEN 1 ELSE 0 END) FROM {tbl}"
-        ).fetchone()
-        print(f"  {tbl:9s}: {tot:,} rows | Bad OHLC={b_o} | Outside 09:15-15:29={b_h}")
+    tbls = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type IN ('table','view')").fetchall()}
+    for tbl in ("upstox_1m", "angel_1m"):
+        if tbl in tbls:
+            tot, b_o, b_h = conn.execute(
+                f"SELECT COUNT(*), SUM(CASE WHEN open<=0 OR high<low OR close<=0 THEN 1 ELSE 0 END), "
+                f"SUM(CASE WHEN hhmm<'09:15' OR hhmm>'15:29' THEN 1 ELSE 0 END) FROM {tbl}"
+            ).fetchone()
+            print(f"  {tbl:9s}: {tot:,} rows | Bad OHLC={b_o} | Outside 09:15-15:29={b_h}")
+    if "symbol_renames" in tbls:
+        rcnt = conn.execute("SELECT COUNT(*), COUNT(DISTINCT canonical_sym) FROM symbol_renames").fetchone()
+        print(f"  renames  : {rcnt[0]} verified ticker renames ({rcnt[1]} canonical symbols)")
+    if "nse_holidays" in tbls:
+        hcnt = conn.execute("SELECT COUNT(*) FROM nse_holidays").fetchone()[0]
+        nscnt = conn.execute("SELECT COUNT(*) FROM nse_non_sessions").fetchone()[0] if "nse_non_sessions" in tbls else 0
+        print(f"  calendar : {hcnt} NSE holidays | {nscnt} verified non-sessions")
     assert len(rem_dups) == 0 and bad_ohlc == 0 and bad_deliv == 0 and bad_vwap == 0, "Database integrity failed!"
 
     print("\n=== 2. 2026 CONTRACT-NOTE CHARGE CHECK (₹1,00,000 Buy -> ₹1,08,000 Sell) ===")
@@ -91,24 +115,40 @@ def audit_database(conn: sqlite3.Connection) -> None:
 
 
 def load_clean_4yr_dataset(conn: sqlite3.Connection):
+    # Load verified symbol_renames (old_sym -> canonical_sym) so renamed stocks & ETFs (SETFNIF50->SBINIFTY50,
+    # SETFGOLD->SBIGOLD, HDFCMFGETF->HDFCGOLD, NETFSILVER->SILVERBEES, TATAMOTORS->TMPV) stay 100% continuous!
+    has_ren = conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='symbol_renames'").fetchone()
+    ren_map: dict[str, str] = (
+        dict(conn.execute("SELECT old_sym, canonical_sym FROM symbol_renames").fetchall())
+        if has_ren else {}
+    )
+
     # Load EQ + BE continuously so stocks shifting between BE and EQ never suffer rolling-indicator gaps!
     df = pd.read_sql_query(
         """
         SELECT dt, symbol, series, open, high, low, close, vwap, vol, turnover_lacs, trades, deliv_pct
         FROM eod_bhav
         WHERE series IN ('EQ', 'BE') AND close > 0 AND vol > 0 AND trades > 0
-        ORDER BY symbol, dt
+        ORDER BY dt, symbol
         """,
         conn,
     )
+    if ren_map:
+        df["symbol"] = df["symbol"].map(lambda s: ren_map.get(s, s))
+    df = (
+        df.sort_values(["symbol", "dt", "series"], ascending=[True, True, False])
+        .drop_duplicates(["symbol", "dt"], keep="first")
+        .reset_index(drop=True)
+    )
+
     fo_by_dt: dict[str, set[str]] = {}
     for d, s in conn.execute("SELECT dt, symbol FROM fo_fut WHERE inst_type = 'STF'").fetchall():
-        fo_by_dt.setdefault(d, set()).add(s)
+        fo_by_dt.setdefault(d, set()).add(ren_map.get(s, s) if ren_map else s)
     fo_dts = sorted(fo_by_dt.keys())
 
     has_ca_tbl = conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='corp_actions'").fetchone()
     major_ca_set = (
-        {(r[0], r[1]) for r in conn.execute("SELECT ex_dt, symbol FROM corp_actions WHERE is_major = 1").fetchall()}
+        {(r[0], ren_map.get(r[1], r[1]) if ren_map else r[1]) for r in conn.execute("SELECT ex_dt, symbol FROM corp_actions WHERE is_major = 1").fetchall()}
         if has_ca_tbl else set()
     )
 
@@ -136,27 +176,32 @@ def load_clean_4yr_dataset(conn: sqlite3.Connection):
         | ((df["open"] / prev_c - 1.0).abs() > 0.25)
         | ((df["close"] / prev_c - 1.0).abs() > 0.28)
     )
-    df["split_last_20d"] = g["split_flag"].transform(lambda s: s.astype(int).rolling(20, min_periods=1).max() > 0)
+    df["split_int"] = df["split_flag"].astype(int)
+    df["tr"] = np.maximum(df["high"] - df["low"], np.maximum((df["high"] - prev_c).abs(), (df["low"] - prev_c).abs()))
+    df["amihud"] = df["ret_1d"].abs() / (df["turnover_lacs"] / 100.0).replace(0, np.nan)
+    g = df.groupby("symbol", sort=False)
+    df["deliv_s1"] = g["deliv_val_lacs"].shift(1)
+    df["trdsz_s1"] = g["avg_trdsz"].shift(1)
+    df["amihud_s1"] = g["amihud"].shift(1)
+    g = df.groupby("symbol", sort=False)
 
-    tr = np.maximum(df["high"] - df["low"], np.maximum((df["high"] - prev_c).abs(), (df["low"] - prev_c).abs()))
-    df["tr"] = tr
-    df["atr14"] = g["tr"].transform(lambda s: s.rolling(14, min_periods=14).mean())
+    df["split_last_20d"] = g["split_int"].rolling(20, min_periods=1).max().reset_index(level=0, drop=True) > 0
+    df["atr14"] = g["tr"].rolling(14, min_periods=14).mean().reset_index(level=0, drop=True)
     df["atr_pct"] = df["atr14"] / df["close"]
-    df["ema20"] = g["close"].transform(lambda s: s.ewm(span=20, adjust=False).mean())
-    df["ema50"] = g["close"].transform(lambda s: s.ewm(span=50, adjust=False).mean())
-    df["med_turn_20d"] = g["turnover_lacs"].transform(lambda s: s.rolling(20, min_periods=20).median())
-    df["avg_deliv_20d"] = g["deliv_val_lacs"].transform(lambda s: s.shift(1).rolling(20, min_periods=15).mean())
-    df["avg_trdsz_20d"] = g["avg_trdsz"].transform(lambda s: s.shift(1).rolling(20, min_periods=15).mean())
-    df["high_120d"] = g["high"].transform(lambda s: s.rolling(120, min_periods=40).max())
+    df["ema20"] = g["close"].ewm(span=20, adjust=False).mean().reset_index(level=0, drop=True)
+    df["ema50"] = g["close"].ewm(span=50, adjust=False).mean().reset_index(level=0, drop=True)
+    df["med_turn_20d"] = g["turnover_lacs"].rolling(20, min_periods=20).median().reset_index(level=0, drop=True)
+    df["avg_deliv_20d"] = g["deliv_s1"].rolling(20, min_periods=15).mean().reset_index(level=0, drop=True)
+    df["avg_trdsz_20d"] = g["trdsz_s1"].rolling(20, min_periods=15).mean().reset_index(level=0, drop=True)
+    df["high_120d"] = g["high"].rolling(120, min_periods=40).max().reset_index(level=0, drop=True)
     df["dist_hi120"] = df["close"] / df["high_120d"] - 1.0
     df["dist_ema20"] = df["close"] / df["ema20"] - 1.0
     df["deliv_ratio"] = df["deliv_val_lacs"] / df["avg_deliv_20d"].replace(0, np.nan)
     df["trdsz_ratio"] = df["avg_trdsz"] / df["avg_trdsz_20d"].replace(0, np.nan)
     # Amihud Illiquidity / Stealth Absorption Ratio: |ret_1d| / Turnover_Cr vs 20d stock median (<= 1.0x = stealth absorption!)
-    df["amihud"] = df["ret_1d"].abs() / (df["turnover_lacs"] / 100.0).replace(0, np.nan)
-    df["amihud_med20"] = g["amihud"].transform(lambda s: s.shift(1).rolling(20, min_periods=15).median())
+    df["amihud_med20"] = g["amihud_s1"].rolling(20, min_periods=15).median().reset_index(level=0, drop=True)
     df["amihud_ratio"] = df["amihud"] / df["amihud_med20"].replace(0, np.nan)
-    df["ann_vol"] = g["ret_1d"].transform(lambda s: s.rolling(20, min_periods=15).std()) * np.sqrt(250.0)
+    df["ann_vol"] = g["ret_1d"].rolling(20, min_periods=15).std().reset_index(level=0, drop=True) * np.sqrt(250.0)
     rng = (df["high"] - df["low"]).replace(0, np.nan)
     df["close_pos"] = (df["close"] - df["low"]) / rng
     df["upper_wick"] = (df["high"] - np.maximum(df["open"], df["close"])) / rng
@@ -176,7 +221,7 @@ def load_clean_4yr_dataset(conn: sqlite3.Connection):
     eq_only = df[df["series"] == "EQ"]
     liq = eq_only[(eq_only["med_turn_20d"] >= 2000.0) & (~eq_only["split_flag"])]
     reg = liq.groupby("dt").agg(breadth20=("above_ema20", "mean"), breadth50=("above_ema50", "mean"))
-    dates = sorted(reg.index.unique())[55:]  # warmup -> 914 clean trading days
+    dates = sorted(reg.index.unique())[55:]  # warmup
 
     sub = eq_only[eq_only["dt"].isin(dates)]
     by_dt = {dt: grp.set_index("symbol") for dt, grp in sub.groupby("dt")}
@@ -204,15 +249,15 @@ def run_u5_champion(
     pause = 0
     consec_losses = 0
     dt_to_pos = {d: i for i, d in enumerate(ret_piv.index)}
-    daily_liq = liq_rate / 250.0
     cal_yrs = (pd.Timestamp(dates[-1]) - pd.Timestamp(dates[0])).days / 365.25
 
     for i, dt in enumerate(dates):
         today = by_dt.get(dt)
         if today is None:
             continue
-        if daily_liq > 0:
-            cash *= (1.0 + daily_liq)
+        d_liq = _daily_liq_rate(liq_rate, dt)
+        if d_liq > 0:
+            cash *= (1.0 + d_liq)
         cur_b20 = float(reg.loc[dt, "breadth20"])
         cur_b50 = float(reg.loc[dt, "breadth50"])
 
@@ -428,14 +473,15 @@ def run_w3_etf(dates, by_dt, *, initial_capital=500_000.0, rebal_offset=0, liq_r
     open_pos: dict[str, dict] = {}
     eq_rows = []
     pending_rebal = None
-    daily_liq = liq_rate / 250.0
     slip = 0.0005
     splits = 0
 
     for i, dt in enumerate(dates):
         today = by_dt[dt]
         etoday = today[today["inst_class"].isin(["EQ_ETF", "COMM_ETF"])]
-        cash *= (1.0 + daily_liq)
+        d_liq = _daily_liq_rate(liq_rate, dt)
+        if d_liq > 0:
+            cash *= (1.0 + d_liq)
 
         for sym in list(open_pos.keys()):
             if open_pos[sym].get("exit_t1") and sym in etoday.index:
@@ -567,15 +613,29 @@ def main() -> None:
     tdf_main.to_csv(TRADES_OUT_PATH, index=False)
     print(f"  Saved clean trade ledger -> {TRADES_OUT_PATH} ({len(tdf_main)} trades)")
 
-    # Forensic trade check (F&O leakage + Upstox 1-min split check)
+    # Forensic trade check (F&O leakage + Renamed-ETF guard + Upstox 1-min split check)
+    has_ren_t = conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='symbol_renames'").fetchone()
+    canon_to_aliases: dict[str, list[str]] = {}
+    if has_ren_t:
+        for osym, csym in conn.execute("SELECT old_sym, canonical_sym FROM symbol_renames").fetchall():
+            canon_to_aliases.setdefault(csym, []).append(osym)
     up_syms = {r[0] for r in conn.execute("SELECT DISTINCT symbol FROM upstox_1m").fetchall()}
-    fo_leaks = [r["symbol"] for _, r in tdf_main.iterrows() if r["symbol"] in get_fo_set(r["sig_dt"])]
+    fo_leaks = [r["symbol"] for _, r in tdf_main.iterrows() if r["inst_class"] == "STOCK" and r["symbol"] in get_fo_set(r["sig_dt"])]
+    eq_etf_leaks = [r["symbol"] for _, r in tdf_main.iterrows() if r["inst_class"] == "EQ_ETF" or r["symbol"] in ("SETFNIF50", "SBINIFTY50")]
     split_exits = (tdf_main["rsn"] == "SPLIT").sum()
     up_mismatches = []
     up_checked = 0
-    for _, tr in tdf_main[tdf_main["symbol"].isin(up_syms)].iterrows():
-        be = conn.execute("SELECT open FROM upstox_1m WHERE symbol=? AND dt=? ORDER BY ts LIMIT 1", (tr["symbol"], tr["entry_dt"])).fetchone()
-        bx = conn.execute("SELECT close FROM upstox_1m WHERE symbol=? AND dt=? ORDER BY ts DESC LIMIT 1", (tr["symbol"], tr["exit_dt"])).fetchone()
+    for _, tr in tdf_main.iterrows():
+        cand_syms = [tr["symbol"], *canon_to_aliases.get(tr["symbol"], [])]
+        match_syms = [s for s in cand_syms if s in up_syms]
+        if not match_syms:
+            continue
+        be = bx = None
+        for ms in match_syms:
+            if not be:
+                be = conn.execute("SELECT open FROM upstox_1m WHERE symbol=? AND dt=? ORDER BY ts LIMIT 1", (ms, tr["entry_dt"])).fetchone()
+            if not bx:
+                bx = conn.execute("SELECT close FROM upstox_1m WHERE symbol=? AND dt=? ORDER BY ts DESC LIMIT 1", (ms, tr["exit_dt"])).fetchone()
         if not be:
             continue
         up_checked += 1
@@ -584,16 +644,20 @@ def main() -> None:
         if abs(rx / re - 1.0) > 0.03:
             up_mismatches.append((tr["symbol"], tr["entry_dt"], tr["exit_dt"]))
     print(f"\n=== 4. TRADE FORENSIC AUDIT ({len(tdf_main)} TRADES) ===")
-    print(f"  F&O Signal Leakage: {len(fo_leaks)} | Split Exits: {split_exits} | Upstox 1m Verified: {up_checked}/{len(tdf_main)} | Hidden Splits During Hold: {len(up_mismatches)}")
+    print(
+        f"  F&O Signal Leakage: {len(fo_leaks)} | Disguised EQ_ETF Leaks: {len(eq_etf_leaks)} | "
+        f"Split Exits: {split_exits} | Upstox 1m Verified: {up_checked}/{len(tdf_main)} | Hidden Splits During Hold: {len(up_mismatches)}"
+    )
+    assert len(fo_leaks) == 0 and len(eq_etf_leaks) == 0 and len(up_mismatches) == 0, "Trade forensic audit failed!"
 
-    # Explicit-Cash + 6% LiquidBees + W3 ETF + 70/30 Blend + Monte Carlo
-    print("\n=== 5. EXPLICIT-CASH (+6% LIQBEES) + W3 ETF (5 OFFSETS) + 70/30 BLEND ===")
-    _, tu5_liq, edf_u5 = run_u5_champion(dates, by_dt, reg, get_fo_set, ret_piv, liq_rate=0.060, amihud_max=1.0)
-    _, _, edf_u5t = run_u5_champion(dates, by_dt, reg, get_fo_set, ret_piv, slip_stock=0.0024, delivery_brok=20.0, liq_rate=0.060, amihud_max=1.0)
+    # Explicit-Cash (REAL Annual LiquidBees: 3.25%-6.50%) + W3 ETF (5 Offsets) + 70/30 Blend + Monte Carlo
+    print("\n=== 5. EXPLICIT-CASH (REAL ANNUAL LIQBEES 3.25%-6.50%) + W3 ETF (5 OFFSETS) + 70/30 BLEND ===")
+    _, tu5_liq, edf_u5 = run_u5_champion(dates, by_dt, reg, get_fo_set, ret_piv, liq_rate=-1.0, amihud_max=1.0)
+    _, _, edf_u5t = run_u5_champion(dates, by_dt, reg, get_fo_set, ret_piv, slip_stock=0.0024, delivery_brok=20.0, liq_rate=-1.0, amihud_max=1.0)
     w3_off_rows = []
     edf_w3_main = None
     for off in (0, 4, 8, 12, 16):
-        ew, sp = run_w3_etf(dates, by_dt, rebal_offset=off, liq_rate=0.060)
+        ew, sp = run_w3_etf(dates, by_dt, rebal_offset=off, liq_rate=-1.0)
         if off == 0:
             edf_w3_main = ew
         m = eq_metrics(f"W3 Offset Day+{off:02d}", ew["equity"], 500_000.0, cal_yrs)
@@ -605,8 +669,8 @@ def main() -> None:
     e_w3 = edf_w3_main["equity"].reindex(e_u5.index)
     print(f"\n  Daily Return Correlation (v3 vs W3): {e_u5.pct_change().corr(e_w3.pct_change()):.3f}")
     b = [
-        eq_metrics("100% Champion v3 (U5+Amihud + 6% LiqBees)", e_u5, 500_000.0, cal_yrs),
-        eq_metrics("100% v3 TORTURE (3x Slip + ₹20 + LiqBees)", e_u5t, 500_000.0, cal_yrs),
+        eq_metrics("100% Champion v3 (U5+Amihud + Real LiqBees)", e_u5, 500_000.0, cal_yrs),
+        eq_metrics("100% v3 TORTURE (3x Slip + ₹20 + Real Liq)",  e_u5t, 500_000.0, cal_yrs),
         eq_metrics("100% W3 Zero-STT ETF (VolTgt 12% + EMA50)", e_w3, 500_000.0, cal_yrs),
         eq_metrics("70% Champion v3 + 30% W3 Zero-STT ETF", 0.70 * e_u5 + 0.30 * e_w3, 500_000.0, cal_yrs),
     ]
@@ -627,10 +691,10 @@ def main() -> None:
     print("\n=== 6. SHARED-POOL ARCHITECTURE AUDIT (ONE ACCOUNT: v3 PRIORITY + W3 50% IDLE-CASH SWEEP) ===")
     sp_rows = []
     for lbl, kw in [
-        ("Shared Pool [₹5L, 0% LiqBees Pure]",      dict(initial_capital=500_000.0, w3_max_wt=0.50, max_pos_v3=6, liq_rate=0.0)),
-        ("Shared Pool [₹5L, 6% LiqBees, 1x Slip]", dict(initial_capital=500_000.0, w3_max_wt=0.50, max_pos_v3=6, liq_rate=0.060)),
-        ("Shared Pool [₹5L, 3x + ₹20 Torture]",    dict(initial_capital=500_000.0, w3_max_wt=0.50, max_pos_v3=6, liq_rate=0.060, slip_stock=0.0024, delivery_brok=20.0)),
-        ("Shared Pool [₹1L, 6% LiqBees, max4]",    dict(initial_capital=100_000.0, w3_max_wt=0.50, max_pos_v3=4, liq_rate=0.060)),
+        ("Shared Pool [₹5L, 0% LiqBees Pure]",         dict(initial_capital=500_000.0, w3_max_wt=0.50, max_pos_v3=6, liq_rate=0.0)),
+        ("Shared Pool [₹5L, Real LiqBees, 1x Slip]",  dict(initial_capital=500_000.0, w3_max_wt=0.50, max_pos_v3=6, liq_rate=-1.0)),
+        ("Shared Pool [₹5L, 3x + ₹20 Torture]",       dict(initial_capital=500_000.0, w3_max_wt=0.50, max_pos_v3=6, liq_rate=-1.0, slip_stock=0.0024, delivery_brok=20.0)),
+        ("Shared Pool [₹1L, Real LiqBees, max4]",     dict(initial_capital=100_000.0, w3_max_wt=0.50, max_pos_v3=4, liq_rate=-1.0)),
     ]:
         sp_rows.append({"mode": lbl, **run_shared_pool_audited(dates, by_dt, reg, get_fo_set, ret_piv, **kw)})
     print(pd.DataFrame(sp_rows).to_string(index=False))
@@ -645,7 +709,7 @@ def run_shared_pool_audited(
     rebal_offset: int = 0,
     slip_stock: float = 0.0008,
     delivery_brok: float = 0.0,
-    liq_rate: float = 0.060,
+    liq_rate: float = -1.0,
 ) -> dict:
     """Single-account Shared-Pool simulation with strict ₹0.00 cash conservation & <=100% util assertions."""
     cash = initial_capital
@@ -658,7 +722,6 @@ def run_shared_pool_audited(
     pause = 0
     consec_losses = 0
     dt_to_pos = {d: i for i, d in enumerate(ret_piv.index)}
-    daily_liq = liq_rate / 250.0
     slip_etf = 0.0005
     cal_yrs = (pd.Timestamp(dates[-1]) - pd.Timestamp(dates[0])).days / 365.25
 
@@ -672,8 +735,9 @@ def run_shared_pool_audited(
     for i, dt in enumerate(dates):
         today = by_dt[dt]
         etoday = today[today["inst_class"].isin(["EQ_ETF", "COMM_ETF"])]
-        if daily_liq > 0:
-            intr = cash * daily_liq
+        d_liq = _daily_liq_rate(liq_rate, dt)
+        if d_liq > 0:
+            intr = cash * d_liq
             cash += intr
             tot_liq_int += intr
         cur_b20 = float(reg.loc[dt, "breadth20"])

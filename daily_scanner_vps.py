@@ -43,12 +43,18 @@ import pandas as pd
 import requests
 
 BASE_DIR = Path(__file__).resolve().parent
-DB_PATH = BASE_DIR / "data" / "trading.db"
+UPSTOX_DB_PATH = BASE_DIR / "data" / "trading_upstox.db"
+LEGACY_DB_PATH = BASE_DIR / "data" / "trading.db"
+DB_PATH = UPSTOX_DB_PATH if (UPSTOX_DB_PATH.exists() or not LEGACY_DB_PATH.exists()) else LEGACY_DB_PATH
 ETF_MASTER_PATH = BASE_DIR / "data" / "eq_etfseclist.csv"
 IST = timezone(timedelta(hours=5, minutes=30))
 ETF_REFRESH_MAX_AGE_DAYS = 7
 HOLIDAY_REFRESH_MAX_AGE_DAYS = 30
 FO_MAX_LAG_DAYS_LIVE = 7
+GAP_RETRY_LOOKBACK_DAYS = 90    # Retry any failed/missing Cash or F&O trading day for 90 calendar days (never drop after 7d!)
+WEEKEND_LOOKBACK_DAYS = 14      # Check recent Sat/Sun for NSE special sessions (Budget, DR switchover, Muhurat)
+GAP_BLOCK_DAYS = 30             # Block live Buy orders if an unexplained missing weekday exists inside last 30 calendar days
+GAP_WARN_DAYS = 60              # Warn loudly on any unexplained missing weekday inside last 60 calendar days
 DOWNLOAD_WORKERS = 2        # Polite concurrency so NSE/Akamai WAF never rate-limits bootstrap downloads
 DOWNLOAD_PACE_SEC = 0.20    # Brief pause between requests during multi-day downloads
 MIN_CASH_ROWS = 1500        # 4-yr NSE EQ+BE min is 1,951 (current ~2,900) — rejects truncated/corrupt CSVs
@@ -182,6 +188,28 @@ def ensure_tables(conn: sqlite3.Connection) -> None:
         );
         """
     )
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS nse_non_sessions (
+            dt TEXT PRIMARY KEY,
+            reason TEXT NOT NULL,
+            checked_at TEXT NOT NULL
+        );
+        """
+    )
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS symbol_renames (
+            old_sym TEXT PRIMARY KEY,
+            new_sym TEXT NOT NULL,
+            canonical_sym TEXT NOT NULL,
+            old_end_dt TEXT NOT NULL,
+            new_start_dt TEXT NOT NULL,
+            close_match REAL NOT NULL
+        );
+        """
+    )
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_ren_canon ON symbol_renames(canonical_sym);")
     conn.commit()
 
 
@@ -192,13 +220,138 @@ def _load_holidays_map(conn: sqlite3.Connection) -> dict[str, str]:
     return {r[0]: r[1] for r in conn.execute("SELECT dt, description FROM nse_holidays").fetchall()}
 
 
-def sync_recent_days(conn: sqlite3.Connection, lookback_days: int = 7) -> list[str]:
+def _load_non_sessions_set(conn: sqlite3.Connection) -> set[str]:
+    has_tbl = conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='nse_non_sessions'").fetchone()
+    if not has_tbl:
+        return set()
+    return {r[0] for r in conn.execute("SELECT dt FROM nse_non_sessions").fetchall()}
+
+
+def _sync_and_load_rename_map(
+    conn: sqlite3.Connection,
+    df_win: pd.DataFrame,
+    latest_dt: str,
+    persist: bool = True,
+) -> tuple[dict[str, str], list[tuple[str, str, str]]]:
+    """Load verified symbol_renames (old_sym -> canonical_sym) AND auto-detect any newly renamed
+    NSE stocks/ETFs inside df_win via exact consecutive-day close == prev_close continuity.
+    """
+    has_tbl = conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='symbol_renames'").fetchone()
+    direct: dict[str, tuple[str, str, str, float]] = {}
+    if has_tbl:
+        for osym, nsym, _canon, oend, nstart, px in conn.execute(
+            "SELECT old_sym, new_sym, canonical_sym, old_end_dt, new_start_dt, close_match FROM symbol_renames"
+        ).fetchall():
+            direct[osym] = (nsym, oend, nstart, float(px))
+
+    newly_found: list[tuple[str, str, str]] = []
+    if not df_win.empty and "prev_close" in df_win.columns:
+        dts = sorted(df_win["dt"].unique())
+        if len(dts) >= 2:
+            dt_idx = {d: i for i, d in enumerate(dts)}
+            min_dt_w = dts[0]
+            first_row: dict[str, tuple[str, float | None]] = {}
+            last_row: dict[str, tuple[str, float]] = {}
+            for dt, sym, pc, c in zip(
+                df_win["dt"].values, df_win["symbol"].values, df_win["prev_close"].values, df_win["close"].values
+            ):
+                if sym not in first_row:
+                    first_row[sym] = (dt, float(pc) if pd.notna(pc) else None)
+                last_row[sym] = (dt, float(c))
+
+            started_by_i: dict[int, list[tuple[str, str, float | None]]] = {}
+            ended: list[tuple[str, int, str, float]] = []
+            for sym, (fdt, fpc) in first_row.items():
+                ldt, lc = last_row[sym]
+                if ldt < latest_dt and lc >= 1.0 and sym not in direct:
+                    ended.append((sym, dt_idx[ldt], ldt, lc))
+                if fdt > min_dt_w:
+                    started_by_i.setdefault(dt_idx[fdt], []).append((sym, fdt, fpc))
+
+            used_new = {v[0] for v in direct.values()}
+            for osym, oi, oldt, olc in ended:
+                matches = []
+                for gap in (1, 2, 3):
+                    for nsym, nfdt, nfpc in started_by_i.get(oi + gap, []):
+                        if nsym != osym and nfpc is not None and abs(nfpc - olc) <= 0.05:
+                            matches.append((gap, nsym, nfdt))
+                if len(matches) == 1:
+                    _, nsym, nfdt = matches[0]
+                    if nsym not in used_new:
+                        direct[osym] = (nsym, oldt, nfdt, round(olc, 2))
+                        used_new.add(nsym)
+                        newly_found.append((osym, nsym, nfdt))
+
+    def _resolve(s: str) -> str:
+        seen = {s}
+        cur = s
+        while cur in direct:
+            nxt = direct[cur][0]
+            if nxt in seen:
+                break
+            seen.add(nxt)
+            cur = nxt
+        return cur
+
+    ren_map = {osym: _resolve(osym) for osym in direct}
+    if persist and newly_found and has_tbl:
+        up_rows = [(osym, v[0], ren_map[osym], v[1], v[2], v[3]) for osym, v in direct.items()]
+        conn.executemany("INSERT OR REPLACE INTO symbol_renames VALUES (?,?,?,?,?,?)", up_rows)
+        conn.commit()
+    return ren_map, newly_found
+
+
+def _detect_missing_gaps(
+    conn: sqlite3.Connection,
+    latest_dt: str,
+    holidays_map: dict[str, str],
+    non_sessions_set: set[str],
+    warn_days: int = GAP_WARN_DAYS,
+    block_days: int = GAP_BLOCK_DAYS,
+) -> tuple[list[str], list[str], list[str]]:
+    """Audit eod_bhav & fo_fut for unexplained missing weekdays (holes) inside last warn_days.
+
+    Returns (recent_cash_gaps_within_block_days, older_cash_gaps, missing_fo_dates_last_30_sessions).
+    """
+    end_d = date.fromisoformat(latest_dt)
+    start_d = end_d - timedelta(days=warn_days)
+    block_cut = (end_d - timedelta(days=block_days)).strftime("%Y-%m-%d")
+    start_iso = start_d.strftime("%Y-%m-%d")
+    eod_dts = {
+        r[0]
+        for r in conn.execute("SELECT DISTINCT dt FROM eod_bhav WHERE dt >= ? AND dt <= ?", (start_iso, latest_dt)).fetchall()
+    }
+    fo_dts = {
+        r[0]
+        for r in conn.execute("SELECT DISTINCT dt FROM fo_fut WHERE dt >= ? AND dt <= ?", (start_iso, latest_dt)).fetchall()
+    }
+    recent_gaps: list[str] = []
+    older_gaps: list[str] = []
+    d = start_d
+    while d <= end_d:
+        iso = d.strftime("%Y-%m-%d")
+        if d.weekday() < 5 and iso not in eod_dts and iso not in holidays_map and iso not in non_sessions_set:
+            if iso >= block_cut:
+                recent_gaps.append(iso)
+            else:
+                older_gaps.append(iso)
+        d += timedelta(days=1)
+
+    recent_30_eod = sorted(eod_dts)[-30:]
+    fo_gaps = [dt for dt in recent_30_eod if dt not in fo_dts]
+    return recent_gaps, older_gaps, fo_gaps
+
+
+def sync_recent_days(conn: sqlite3.Connection, lookback_days: int = GAP_RETRY_LOOKBACK_DAYS) -> list[str]:
     """Fetch Official NSE Holiday Calendar, Cash & F&O Bhavcopy, ETF Master, and Corporate Actions.
 
-    FAIL-LOUD & POLITE DESIGN:
+    FAIL-LOUD, GAP-PROOF & POLITE DESIGN:
     - Syncs official NSE CM Holiday Calendar first (skips holiday downloads & prevents holiday false alarms).
-    - Uses polite 2-worker concurrency + retry/backoff (prevents Akamai/NSE WAF rate-limiting).
-    - Enforces strict minimum row-count validation BEFORE inserting any Cash/F&O/ETF file into SQLite.
+    - Retries ANY missing non-holiday weekday in the last 90 calendar days until downloaded (never drops after 7d!).
+    - Caches ONLY confirmed past (d < today) 404/holiday-duplicate dates in nse_non_sessions; network/HTTP/corrupt
+      errors are NEVER cached so they automatically retry on every future run!
+    - Checks recent 14 days of weekends (Sat/Sun) so NSE special weekend sessions are NEVER missed.
+    - Retries missing F&O Bhavcopy for EVERY Cash trading day in the last 90 days!
     """
     from concurrent.futures import ThreadPoolExecutor
 
@@ -259,29 +412,27 @@ def sync_recent_days(conn: sqlite3.Connection, lookback_days: int = 7) -> list[s
             warnings_out.append(msg)
 
     holidays_set = set(_load_holidays_map(conn).keys())
+    non_sessions_set = _load_non_sessions_set(conn)
     existing_cash = {r[0] for r in conn.execute("SELECT DISTINCT dt FROM eod_bhav").fetchall()}
     existing_fo = {r[0] for r in conn.execute("SELECT DISTINCT dt FROM fo_fut").fetchall()}
 
-    cash_lookback = 190 if len(existing_cash) < 120 else lookback_days
-    if cash_lookback > lookback_days:
+    cash_lookback = 190 if len(existing_cash) < 120 else max(lookback_days, GAP_RETRY_LOOKBACK_DAYS)
+    if len(existing_cash) < 120:
         print(f"[BOOTSTRAP] Fresh DB ({len(existing_cash)} days) — fetching last {cash_lookback} calendar days of NSE Cash Bhavcopy ({DOWNLOAD_WORKERS} polite workers)...")
 
-    # Check ALL calendar days (Mon–Sun) so NSE special weekend sessions (Union Budget, DR Switchover,
-    # Diwali Muhurat Trading) are NEVER missed! Normal weekends return 404 or fail DATE1/TradDt guards safely.
-    cash_dates = [
-        today - timedelta(days=o)
-        for o in range(cash_lookback, -1, -1)
-        if (today - timedelta(days=o)).strftime("%Y-%m-%d") not in existing_cash
-        and (today - timedelta(days=o)).strftime("%Y-%m-%d") not in holidays_set
-    ]
-    fo_dates = [
-        today - timedelta(days=o)
-        for o in range(lookback_days, -1, -1)
-        if (today - timedelta(days=o)).strftime("%Y-%m-%d") not in existing_fo
-        and (today - timedelta(days=o)).strftime("%Y-%m-%d") not in holidays_set
-    ]
+    # Check ALL missing weekdays in last 90d (or 190d bootstrap) + weekends in last 14d (for special sessions)!
+    # Confirmed past 404/holidays are in nse_non_sessions, so normal daily runs fetch ONLY today (1 request!).
+    cash_dates: list[date] = []
+    for o in range(cash_lookback, -1, -1):
+        d = today - timedelta(days=o)
+        iso = d.strftime("%Y-%m-%d")
+        if iso in existing_cash or iso in holidays_set or iso in non_sessions_set:
+            continue
+        if d.weekday() >= 5 and o > WEEKEND_LOOKBACK_DAYS and len(existing_cash) >= 120:
+            continue
+        cash_dates.append(d)
 
-    def _fetch_cash(d: date) -> tuple[str, list[tuple], str | None]:
+    def _fetch_cash(d: date) -> tuple[str, list[tuple], str | None, str | None]:
         iso = d.strftime("%Y-%m-%d")
         url = CASH_URL.format(ddmmyyyy=d.strftime("%d%m%Y"))
         worker_sess = requests.Session()
@@ -290,11 +441,12 @@ def sync_recent_days(conn: sqlite3.Connection, lookback_days: int = 7) -> list[s
                 time.sleep(DOWNLOAD_PACE_SEC)
             r = _http_get_with_retry(worker_sess, url, timeout=15)
             if r.status_code == 404:
-                return iso, [], None  # Normal on unscheduled holiday or before EOD upload
+                # Only cache as confirmed non-session if strictly in the past (d < today)!
+                return iso, [], None, ("HTTP_404" if d < today else None)
             if r.status_code != 200:
-                return iso, [], f"Cash Bhavcopy {iso}: HTTP {r.status_code}"
+                return iso, [], f"Cash Bhavcopy {iso}: HTTP {r.status_code}", None
             if "SYMBOL" not in r.text[:250]:
-                return iso, [], f"Cash Bhavcopy {iso}: unexpected response body (NSE block/HTML?)"
+                return iso, [], f"Cash Bhavcopy {iso}: unexpected response body (NSE block/HTML?)", None
             rows_by_sym: dict[str, tuple] = {}
             for raw in csv.DictReader(io.StringIO(r.text)):
                 row = {k.strip(): (v.strip() if v else "") for k, v in raw.items() if k}
@@ -302,10 +454,10 @@ def sync_recent_days(conn: sqlite3.Connection, lookback_days: int = 7) -> list[s
                 if d1:
                     try:
                         if datetime.strptime(d1, "%d-%b-%Y").date() != d:
-                            return iso, [], None  # NSE holiday duplicate file -> safely ignore!
+                            return iso, [], None, ("HOLIDAY_DUP" if d < today else None)
                     except ValueError:
                         if d1.upper() != d.strftime("%d-%b-%Y").upper():
-                            return iso, [], None
+                            return iso, [], None, ("HOLIDAY_DUP" if d < today else None)
                 ser = row.get("SERIES")
                 if ser not in ("EQ", "BE"):
                     continue
@@ -327,16 +479,17 @@ def sync_recent_days(conn: sqlite3.Connection, lookback_days: int = 7) -> list[s
                     iso,
                     [],
                     f"Cash Bhavcopy {iso}: rejected truncated/corrupt file ({len(rows)} < {MIN_CASH_ROWS} EQ+BE rows)",
+                    None,
                 )
-            return iso, rows, None
+            return iso, rows, None, None
         except Exception as exc:
-            return iso, [], f"Cash Bhavcopy {iso}: {type(exc).__name__}: {exc}"
+            return iso, [], f"Cash Bhavcopy {iso}: {type(exc).__name__}: {exc}", None
         finally:
             worker_sess.close()
 
     if cash_dates:
         with ThreadPoolExecutor(max_workers=DOWNLOAD_WORKERS) as ex:
-            for iso, rows, err in ex.map(_fetch_cash, cash_dates):
+            for iso, rows, err, non_sess_rsn in ex.map(_fetch_cash, cash_dates):
                 if err:
                     print(f"[SYNC ERROR] {err}", file=sys.stderr)
                     warnings_out.append(err)
@@ -345,10 +498,23 @@ def sync_recent_days(conn: sqlite3.Connection, lookback_days: int = 7) -> list[s
                         "INSERT OR REPLACE INTO eod_bhav VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                         rows,
                     )
+                    conn.execute("DELETE FROM nse_non_sessions WHERE dt = ?", (iso,))
+                    existing_cash.add(iso)
                     print(f"[SYNC] Cash Bhavcopy {iso}: {len(rows)} rows")
+                elif non_sess_rsn:
+                    conn.execute(
+                        "INSERT OR IGNORE INTO nse_non_sessions VALUES (?,?,?)",
+                        (iso, non_sess_rsn, today_iso),
+                    )
         conn.commit()
 
-    # F&O Bhavcopy (ONLY needed for latest days to exclude active F&O stocks accurately!)
+    # F&O Bhavcopy: retry EVERY Cash trading date in last 90 calendar days that is missing from fo_fut!
+    fo_cut_iso = (today - timedelta(days=max(lookback_days, GAP_RETRY_LOOKBACK_DAYS))).strftime("%Y-%m-%d")
+    fo_dates = sorted(
+        date.fromisoformat(iso)
+        for iso in existing_cash
+        if iso >= fo_cut_iso and iso not in existing_fo
+    )
     for d in fo_dates:
         iso = d.strftime("%Y-%m-%d")
         url = FO_URL.format(yyyymmdd=d.strftime("%Y%m%d"))
@@ -507,6 +673,7 @@ def run_daily_scan(
     conn = sqlite3.connect(str(DB_PATH))
     ensure_tables(conn)
     holidays_map = _load_holidays_map(conn)
+    non_sessions_set = _load_non_sessions_set(conn)
     # Load last ~200 trading days for exact EMA50 convergence, ATR14, 120d High, and 30d correlation
     latest_dt = as_of_dt or conn.execute("SELECT MAX(dt) FROM eod_bhav").fetchone()[0]
     if not latest_dt:
@@ -547,6 +714,32 @@ def run_daily_scan(
             sync_warnings.append(f"STALE CASH DATA OVERRIDDEN (--allow-stale): DB={latest_dt} vs Expected={expected_iso}")
             conn = sqlite3.connect(str(DB_PATH))
 
+    # GUARD #5: Missing-Day Gap Audit — NEVER silently tolerate a missing weekday hole inside the last 60 days!
+    recent_gaps, older_gaps, fo_gaps = _detect_missing_gaps(conn, latest_dt, holidays_map, non_sessions_set)
+    if recent_gaps:
+        g_txt = ", ".join(recent_gaps)
+        if live_mode and as_of_dt is None and not allow_stale:
+            conn.close()
+            alert = [
+                "=" * 88,
+                f"🛑 MISSING-DAY GAP GUARD BLOCKED SCAN | Unexplained Missing Cash Date(s) (last {GAP_BLOCK_DAYS}d): {g_txt}",
+                "These weekdays are missing from eod_bhav and NOT confirmed in nse_holidays / nse_non_sessions.",
+                "Missing days corrupt EMA20, ATR14, DelivX & Amihud! Fix NSE sync (or pass --allow-stale to override).",
+            ]
+            if sync_warnings:
+                alert.append("\n[SYNC ERRORS REPORTED]:")
+                alert.extend(f"  - {w}" for w in sync_warnings)
+            alert.append("=" * 88)
+            msg = "\n".join(alert)
+            print(msg, file=sys.stderr)
+            _send_telegram_if_configured(msg)
+            raise SystemExit(2)
+        sync_warnings.append(f"MISSING CASH TRADING DAY GAP (last {GAP_BLOCK_DAYS}d): {g_txt}")
+    if older_gaps:
+        sync_warnings.append(f"OLDER MISSING CASH DAY GAP ({GAP_BLOCK_DAYS+1}-{GAP_WARN_DAYS}d): {', '.join(older_gaps)}")
+    if fo_gaps:
+        sync_warnings.append(f"MISSING F&O BHAVCOPY DATE(S) (last 30 sessions): {', '.join(fo_gaps[-5:])}")
+
     dts = [
         r[0]
         for r in conn.execute(
@@ -560,20 +753,44 @@ def run_daily_scan(
     min_dt = min(dts)
 
     # Load BOTH EQ and BE series for continuous rolling indicators (fixes BE->EQ gap corruption!)
-    # Today's buyable universe & market breadth are still strictly filtered to series == 'EQ'.
+    # Include prev_close so live auto-rename stitching works with 0-day delay even for brand-new renames!
     df = pd.read_sql_query(
         """
-        SELECT dt, symbol, series, open, high, low, close, vwap,
+        SELECT dt, symbol, series, prev_close, open, high, low, close, vwap,
                vol, turnover_lacs, trades, deliv_pct
         FROM eod_bhav
         WHERE series IN ('EQ', 'BE') AND dt >= ? AND dt <= ? AND close > 0 AND vol > 0 AND trades > 0
-        ORDER BY symbol, dt
+        ORDER BY dt, symbol
         """,
         conn,
         params=(min_dt, latest_dt),
     )
 
-    # Load Official NSE Major Corporate Actions (Bonus, Split, Special Dividend, Rights, Demerger)
+    # Auto-detect & stitch ticker renames (old_sym -> canonical_sym) so renamed stocks/ETFs keep 100%
+    # uninterrupted 200d history AND pre-rename corporate actions match immediately (0-day delay!).
+    ren_map, new_renames = _sync_and_load_rename_map(conn, df, latest_dt, persist=(as_of_dt is None))
+    if new_renames:
+        sync_warnings.append(
+            "AUTO-DETECTED TICKER RENAME(S): "
+            + ", ".join(f"{o}->{n} ({d})" for o, n, d in new_renames)
+        )
+    if ren_map:
+        df["symbol"] = df["symbol"].map(lambda s: ren_map.get(s, s))
+        # Map user-supplied --open positions if an open stock just renamed
+        remapped_open: dict[str, tuple[float, int | None]] = {}
+        for osym, oval in open_positions_map.items():
+            csym = ren_map.get(osym, osym)
+            if csym != osym:
+                sync_warnings.append(f"OPEN POSITION RENAMED: mapped {osym} -> {csym}")
+            remapped_open[csym] = oval
+        open_positions_map = remapped_open
+    df = (
+        df.sort_values(["symbol", "dt", "series"], ascending=[True, True, False])
+        .drop_duplicates(["symbol", "dt"], keep="first")
+        .reset_index(drop=True)
+    )
+
+    # Load Official NSE Major Corporate Actions & canonicalize symbols so pre-rename CAs ALWAYS match!
     up_end = (date.fromisoformat(latest_dt) + timedelta(days=7)).strftime("%Y-%m-%d")
     ca_rows = conn.execute(
         "SELECT ex_dt, symbol, subject FROM corp_actions WHERE is_major = 1 AND ex_dt >= ? AND ex_dt <= ?",
@@ -582,10 +799,11 @@ def run_daily_scan(
     major_ca_map: dict[tuple[str, str], str] = {}
     upcoming_ca_map: dict[str, list[tuple[str, str]]] = {}
     for ex_dt, csym, csubj in ca_rows:
+        csym_c = ren_map.get(csym, csym) if ren_map else csym
         if ex_dt <= latest_dt:
-            major_ca_map[(ex_dt, csym)] = csubj
+            major_ca_map[(ex_dt, csym_c)] = csubj
         else:
-            upcoming_ca_map.setdefault(csym, []).append((ex_dt, csubj))
+            upcoming_ca_map.setdefault(csym_c, []).append((ex_dt, csubj))
     tot_ca_db = conn.execute("SELECT COUNT(*) FROM corp_actions WHERE is_major = 1").fetchone()[0]
 
     # GUARD #2: F&O Exclusion List Freshness & Row-Count Check — NEVER silently use an outdated/truncated F&O list!
@@ -608,7 +826,7 @@ def run_daily_scan(
             raise SystemExit(2)
         sync_warnings.append(f"F&O Exclusion List lag: using {fo_dt} for Cash {latest_dt} ({fo_lag_days}d behind)")
     fo_syms = {
-        r[0]
+        ren_map.get(r[0], r[0]) if ren_map else r[0]
         for r in conn.execute(
             "SELECT DISTINCT symbol FROM fo_fut WHERE dt = ? AND inst_type = 'STF'",
             (fo_dt,),
@@ -757,7 +975,10 @@ def run_daily_scan(
     if b20 < 0.35:
         lines.append("⚠️ MARKET-CRASH SHIELD ACTIVE (Breadth20 < 35%): Exit any OPEN positions currently below Entry next morning at 09:30 AM (T+1)!")
     etf_age_d = (time.time() - ETF_MASTER_PATH.stat().st_mtime) / 86400.0
-    lines.append(f"F&O Excluded: {len(fo_syms)} ({fo_dt}) | ETF Master: {len(etf_df)} ({etf_age_d:.1f}d old) | NSE CorpActions: {tot_ca_db} major")
+    lines.append(
+        f"DB: {DB_PATH.name} | F&O Excluded: {len(fo_syms)} ({fo_dt}) | ETF Master: {len(etf_df)} ({etf_age_d:.1f}d old) | "
+        f"NSE CorpActions: {tot_ca_db} major | Renames: {len(ren_map)} stitched"
+    )
     if sync_warnings:
         lines.append("⚠️ [DATA / SYNC WARNINGS]:")
         for w in sync_warnings:
@@ -1082,7 +1303,7 @@ def main() -> None:
     ensure_tables(conn)
     sync_warns: list[str] = []
     if not args.no_fetch:
-        sync_warns = sync_recent_days(conn, lookback_days=7)
+        sync_warns = sync_recent_days(conn, lookback_days=GAP_RETRY_LOOKBACK_DAYS)
     conn.close()
 
     run_daily_scan(

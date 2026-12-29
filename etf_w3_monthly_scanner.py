@@ -36,10 +36,14 @@ import numpy as np
 import pandas as pd
 
 BASE_DIR = Path(__file__).resolve().parent
-DB_PATH = BASE_DIR / "data" / "trading.db"
+UPSTOX_DB_PATH = BASE_DIR / "data" / "trading_upstox.db"
+LEGACY_DB_PATH = BASE_DIR / "data" / "trading.db"
+DB_PATH = UPSTOX_DB_PATH if (UPSTOX_DB_PATH.exists() or not LEGACY_DB_PATH.exists()) else LEGACY_DB_PATH
 ETF_MASTER_PATH = BASE_DIR / "data" / "eq_etfseclist.csv"
 IST = timezone(timedelta(hours=5, minutes=30))
 INTL_PAT = "MON100|MAFANG|HNGSNGBEES|MASPTOP50|MONQ50|MAHKTECH|EBBETF"
+GAP_BLOCK_DAYS = 30
+GAP_WARN_DAYS = 60
 
 
 def _expected_nse_date(now_ist: datetime | None = None, holidays: set[str] | None = None) -> date:
@@ -111,8 +115,6 @@ def run_w3_scan(
     etf_type_map = dict(zip(etf_df["Symbol"].str.strip(), etf_df["ETF Underlying"].str.strip().str.upper()))
     etf_key_map = dict(zip(etf_df["Symbol"].str.strip(), etf_df["Underlying Key"].str.strip()))
     valid_etfs = [s for s, t in etf_type_map.items() if t in ("EQUITY", "COMMODITY")]
-    # Also include any user-passed --open ETFs in SQL fetch for health check
-    query_syms = sorted(set(valid_etfs) | set(open_positions.keys()))
 
     conn = sqlite3.connect(str(DB_PATH))
     has_hol_tbl = conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='nse_holidays'").fetchone()
@@ -120,6 +122,17 @@ def run_w3_scan(
         {r[0]: r[1] for r in conn.execute("SELECT dt, description FROM nse_holidays").fetchall()}
         if has_hol_tbl else {}
     )
+    has_ns_tbl = conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='nse_non_sessions'").fetchone()
+    non_sessions_set = (
+        {r[0] for r in conn.execute("SELECT dt FROM nse_non_sessions").fetchall()}
+        if has_ns_tbl else set()
+    )
+    has_ren_tbl = conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='symbol_renames'").fetchone()
+    ren_map: dict[str, str] = (
+        dict(conn.execute("SELECT old_sym, canonical_sym FROM symbol_renames").fetchall())
+        if has_ren_tbl else {}
+    )
+
     latest_dt = as_of_dt or conn.execute("SELECT MAX(dt) FROM eod_bhav").fetchone()[0]
     if not latest_dt:
         conn.close()
@@ -141,6 +154,42 @@ def run_w3_scan(
             )
             raise SystemExit(2)
 
+    # Missing-Day Gap Audit (last 60 calendar days; block live W3 orders on unexplained holes in last 30d)
+    end_d = date.fromisoformat(latest_dt)
+    start_iso = (end_d - timedelta(days=GAP_WARN_DAYS)).strftime("%Y-%m-%d")
+    block_cut = (end_d - timedelta(days=GAP_BLOCK_DAYS)).strftime("%Y-%m-%d")
+    eod_recent = {
+        r[0]
+        for r in conn.execute("SELECT DISTINCT dt FROM eod_bhav WHERE dt >= ? AND dt <= ?", (start_iso, latest_dt)).fetchall()
+    }
+    recent_gaps, older_gaps = [], []
+    d_cur = end_d - timedelta(days=GAP_WARN_DAYS)
+    while d_cur <= end_d:
+        iso_c = d_cur.strftime("%Y-%m-%d")
+        if d_cur.weekday() < 5 and iso_c not in eod_recent and iso_c not in holidays_map and iso_c not in non_sessions_set:
+            (recent_gaps if iso_c >= block_cut else older_gaps).append(iso_c)
+        d_cur += timedelta(days=1)
+    gap_warnings: list[str] = []
+    if recent_gaps:
+        if as_of_dt is None and not allow_stale:
+            conn.close()
+            print(
+                f"🛑 MISSING-DAY GAP GUARD BLOCKED W3 SCAN: Unexplained missing weekday(s) in last {GAP_BLOCK_DAYS}d: "
+                f"{', '.join(recent_gaps)}. Run daily_scanner_vps.py to backfill missing Bhavcopy (or pass --allow-stale).",
+                file=sys.stderr,
+            )
+            raise SystemExit(2)
+        gap_warnings.append(f"MISSING CASH DAY GAP (last {GAP_BLOCK_DAYS}d): {', '.join(recent_gaps)}")
+    if older_gaps:
+        gap_warnings.append(f"OLDER MISSING CASH DAY GAP ({GAP_BLOCK_DAYS+1}-{GAP_WARN_DAYS}d): {', '.join(older_gaps)}")
+
+    # Canonicalize user inputs & include all historical ETF aliases (e.g. SETFGOLD->SBIGOLD, HDFCMFGETF->HDFCGOLD)
+    open_positions = {ren_map.get(k, k): v for k, v in open_positions.items()}
+    v3_open_syms = {ren_map.get(s, s) for s in v3_open_syms}
+    target_canon = set(valid_etfs) | set(open_positions.keys())
+    old_aliases = {osym for osym, csym in ren_map.items() if csym in target_canon}
+    query_syms = sorted(target_canon | old_aliases)
+
     dts = [
         r[0]
         for r in conn.execute(
@@ -158,11 +207,19 @@ def run_w3_scan(
         SELECT dt, symbol, series, open, high, low, close, turnover_lacs
         FROM eod_bhav
         WHERE series IN ('EQ', 'BE') AND dt >= ? AND dt <= ? AND close > 0 AND vol > 0 AND symbol IN ({ph})
-        ORDER BY symbol, dt
+        ORDER BY dt, symbol
         """,
         conn,
         params=[min_dt, latest_dt, *query_syms],
     )
+    if ren_map and not df.empty:
+        df["symbol"] = df["symbol"].map(lambda s: ren_map.get(s, s))
+    df = (
+        df.sort_values(["symbol", "dt", "series"], ascending=[True, True, False])
+        .drop_duplicates(["symbol", "dt"], keep="first")
+        .reset_index(drop=True)
+    )
+
     has_ca_tbl = conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='corp_actions'").fetchone()
     major_ca_map: dict[tuple[str, str], str] = {}
     upcoming_ca_map: dict[str, list[tuple[str, str]]] = {}
@@ -172,10 +229,11 @@ def run_w3_scan(
             "SELECT ex_dt, symbol, subject FROM corp_actions WHERE is_major = 1 AND ex_dt >= ? AND ex_dt <= ?",
             (min_dt, up_end),
         ).fetchall():
+            csym_c = ren_map.get(csym, csym) if ren_map else csym
             if ex_dt <= latest_dt:
-                major_ca_map[(ex_dt, csym)] = csubj
+                major_ca_map[(ex_dt, csym_c)] = csubj
             else:
-                upcoming_ca_map.setdefault(csym, []).append((ex_dt, csubj))
+                upcoming_ca_map.setdefault(csym_c, []).append((ex_dt, csubj))
     conn.close()
 
     g = df.groupby("symbol", sort=False)
@@ -205,9 +263,11 @@ def run_w3_scan(
 
     print("=" * 88)
     print(f"W3 ZERO-STT DOMESTIC ETF SCANNER [{mode_lbl} | Vol-Target {vol_target_ann*100:.0f}% + EMA50]")
-    print(f"Date: {latest_dt} | Cap: ₹{capital:,.0f} | Free Cash: ₹{avail_cash:,.0f}")
+    print(f"Date: {latest_dt} | DB: {DB_PATH.name} | Renames: {len(ren_map)} | Cap: ₹{capital:,.0f} | Free Cash: ₹{avail_cash:,.0f}")
     if etf_age_d > 14.0:
         print(f"⚠️ WARN: Official NSE ETF Master ({ETF_MASTER_PATH.name}) is {etf_age_d:.0f} days old — run daily_scanner_vps.py to refresh!")
+    for gw in gap_warnings:
+        print(f"⚠️ [DATA GAP WARN]: {gw}")
     print("=" * 88)
 
     if open_positions:
