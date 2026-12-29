@@ -17,7 +17,10 @@
 | MIX-BALANCED Risk-Parity | 18.0% | −6.8% | |
 | Nifty 50 (NIFTYBEES) | 11.2% | −16.1% | |
 
-रोज़ का एक command: `python3 run_all_engines_vps.py --capital 500000 --mix growth` (cron 19:15 IST)।
+| Engine #4 Mean Reversion RSI-2 (research, फेल) | 9.1% | −17.4% | charges से पहले 26%; ₹2.44 लाख charges में; हर mix को खराब करता है |
+
+रोज़ का एक command: `python3 run_all_engines_vps.py --capital 500000 --mix growth` (cron 19:15 IST)। Engine #4 इसमें नहीं है
+(`reports/engine4/REPORT.md`)।
 Engine #3 की पूरी report: `reports/engine3/REPORT.md`।
 
 ---
