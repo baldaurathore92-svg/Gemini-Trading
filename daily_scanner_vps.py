@@ -15,7 +15,8 @@ Strategy: Engine #1 — Champion v3 (U5 + Amihud Stealth Absorption <= 1.0x)
   * Symbol, Type (NON_FO_STOCK / GOLD_SILVER_ETF), AmihudR
   * ATR-Risk-Parity Qty (default 1.6% risk / 28% max cap, capped by Free Cash * 0.99; pass --conservative for 1.1% / 25%)
   * Entry: 09:30 AM Marketable Limit Buy (<= MaxBuy +2.5%; 1-min verified best fill)
-  * Strat SL (15:20 Close): Entry - 1.5 * ATR14 | Broker Hard SL-Limit: Entry - 2.0 * ATR14
+  * Strat SL (15:20 Close): Entry - 1.5 * ATR14 | Broker Hard SL (SL-M preferred): Entry - 2.0 * ATR14
+    (an SL-Limit does not fill on a gap below it: check pending SL orders at 09:15-09:20 every morning)
   * Book 50% & Hard BE Lock: Entry + 2.2 * ATR14 (book 50% qty & move Broker HARD SL to Entry + 0.6%)
   * Target Limit (remaining 50%): Entry + 5.5 * ATR14 | Max Hold: 50 Trading Days
 
@@ -354,6 +355,82 @@ def _detect_missing_gaps(
     return recent_gaps, older_gaps, fo_gaps
 
 
+CA_HISTORY_DAYS = 5 * 365    # Engine #3 needs ~13 months and Engine #4 (EMA200 on adjusted prices) ~5 years of actions
+CA_MIN_HISTORY_DAYS = 400    # backfill when the oldest stored ex-date is newer than this (fresh or old 200-day VPS DB)
+CA_CHUNK_DAYS = 365          # the NSE API is asked for one year at a time
+
+
+def _ca_windows(today: date, oldest: date | None) -> list[tuple[date, date]]:
+    """Windows for the NSE corporate-actions API: always the last 45 days plus the next 15 (announced ex-dates);
+    plus 5 years of history in 1-year chunks when the table is empty or holds less than CA_MIN_HISTORY_DAYS."""
+    recent_from = today - timedelta(days=45)
+    wins = [(recent_from, today + timedelta(days=15))]
+    if oldest is None or (today - oldest).days < CA_MIN_HISTORY_DAYS:
+        target = today - timedelta(days=CA_HISTORY_DAYS)
+        end = recent_from - timedelta(days=1)
+        while end >= target:
+            start = max(target, end - timedelta(days=CA_CHUNK_DAYS - 1))
+            wins.append((start, end))
+            end = start - timedelta(days=1)
+    return wins
+
+
+def _sync_corp_actions(conn: sqlite3.Connection, sess: requests.Session, today: date) -> list[str]:
+    """Fetch NSE corporate actions (bonus, split, dividend, rights, demerger) into corp_actions.
+    Subjects are stored with single spaces so a re-download never adds a whitespace-only duplicate."""
+    warnings_out: list[str] = []
+    oldest_iso = conn.execute("SELECT MIN(ex_dt) FROM corp_actions").fetchone()[0]
+    oldest = date.fromisoformat(oldest_iso) if oldest_iso else None
+    wins = _ca_windows(today, oldest)
+    if len(wins) > 1:
+        print(f"[BOOTSTRAP] corp_actions history starts {oldest_iso or 'nowhere'}; fetching {len(wins) - 1} yearly "
+              f"chunk(s) back to {wins[-1][0]} for Engines #3/#4")
+    total = major = 0
+    for w_from, w_to in wins:
+        ca_from, ca_to = w_from.strftime("%d-%m-%Y"), w_to.strftime("%d-%m-%Y")
+        try:
+            r_ca = _http_get_with_retry(sess, CA_URL.format(from_d=ca_from, to_d=ca_to), timeout=30)
+            if r_ca.status_code != 200:
+                raise ValueError(f"HTTP {r_ca.status_code}")
+            payload = r_ca.json()
+            if not isinstance(payload, list):
+                raise ValueError(f"unexpected JSON type {type(payload).__name__}")
+            ca_rows = []
+            for item in payload:
+                sym = (item.get("symbol") or "").strip().upper()
+                ex_raw = (item.get("exDate") or "").strip()
+                ser = (item.get("series") or "").strip().upper()
+                subj = " ".join((item.get("subject") or "").split())
+                if not sym or not subj or not ex_raw or ex_raw == "-":
+                    continue
+                try:
+                    ex_iso = datetime.strptime(ex_raw, "%d-%b-%Y").strftime("%Y-%m-%d")
+                except ValueError:
+                    continue
+                is_maj = 1 if any(k in subj.lower() for k in MAJOR_CA_KEYS) else 0
+                ca_rows.append((ex_iso, sym, ser, subj, is_maj))
+            if ca_rows:
+                conn.executemany("INSERT OR REPLACE INTO corp_actions VALUES (?,?,?,?,?)", ca_rows)
+                conn.commit()
+                total += len(ca_rows)
+                major += sum(x[4] for x in ca_rows)
+        except Exception as exc:
+            msg = f"NSE Corporate Actions sync failed ({ca_from}..{ca_to}): {type(exc).__name__}: {exc}"
+            print(f"[SYNC WARN] {msg}", file=sys.stderr)
+            warnings_out.append(msg)
+        if len(wins) > 1:
+            time.sleep(DOWNLOAD_PACE_SEC)
+    if total:
+        print(f"[SYNC] Official NSE Corporate Actions ({len(wins)} window(s)): {total} rows ({major} major)")
+    new_oldest = conn.execute("SELECT MIN(ex_dt) FROM corp_actions").fetchone()[0]
+    if new_oldest is None or (today - date.fromisoformat(new_oldest)).days < CA_MIN_HISTORY_DAYS:
+        warnings_out.append(
+            f"corp_actions history starts {new_oldest or 'nowhere'}: Engines #3/#4 need ~5 years of bonus/split data. "
+            "Copy the full trading_upstox.db to this VPS (preferred) or rerun later."
+        )
+    return warnings_out
+
+
 def _sync_nse_symbol_changes(conn: sqlite3.Connection, sess: requests.Session) -> list[str]:
     """Weekly refresh of NSE's official symbol-change list into symbol_renames (atomic file, never shrinks the table).
 
@@ -683,45 +760,7 @@ def sync_recent_days(conn: sqlite3.Connection, lookback_days: int = GAP_RETRY_LO
             print(f"[SYNC WARN] {msg}", file=sys.stderr)
             warnings_out.append(msg)
 
-    # Sync Official NSE Corporate Actions (Bonus, Split, Special Dividend, Rights, Demerger)
-    ca_count = conn.execute("SELECT COUNT(*) FROM corp_actions").fetchone()[0]
-    ca_back = 200 if ca_count == 0 else 45
-    ca_from = (today - timedelta(days=ca_back)).strftime("%d-%m-%Y")
-    ca_to = (today + timedelta(days=15)).strftime("%d-%m-%Y")
-    try:
-        r_ca = _http_get_with_retry(sess, CA_URL.format(from_d=ca_from, to_d=ca_to), timeout=20)
-        if r_ca.status_code == 200:
-            payload = r_ca.json()
-            if not isinstance(payload, list):
-                raise ValueError(f"unexpected JSON type {type(payload).__name__}")
-            ca_rows = []
-            for item in payload:
-                sym = (item.get("symbol") or "").strip().upper()
-                ex_raw = (item.get("exDate") or "").strip()
-                ser = (item.get("series") or "").strip().upper()
-                subj = (item.get("subject") or "").strip()
-                if not sym or not ex_raw or ex_raw == "-":
-                    continue
-                try:
-                    ex_iso = datetime.strptime(ex_raw, "%d-%b-%Y").strftime("%Y-%m-%d")
-                except ValueError:
-                    continue
-                is_maj = 1 if any(k in subj.lower() for k in MAJOR_CA_KEYS) else 0
-                ca_rows.append((ex_iso, sym, ser, subj, is_maj))
-            if ca_rows:
-                conn.executemany("INSERT OR REPLACE INTO corp_actions VALUES (?,?,?,?,?)", ca_rows)
-                conn.commit()
-                maj_n = sum(x[4] for x in ca_rows)
-                print(f"[SYNC] Official NSE Corporate Actions ({ca_from}..{ca_to}): {len(ca_rows)} total ({maj_n} major)")
-        else:
-            msg = f"NSE Corporate Actions sync failed: HTTP {r_ca.status_code}"
-            print(f"[SYNC WARN] {msg}", file=sys.stderr)
-            warnings_out.append(msg)
-    except Exception as exc:
-        msg = f"NSE Corporate Actions sync failed: {type(exc).__name__}: {exc}"
-        print(f"[SYNC WARN] {msg}", file=sys.stderr)
-        warnings_out.append(msg)
-
+    warnings_out += _sync_corp_actions(conn, sess, today)
     warnings_out += _sync_nse_symbol_changes(conn, sess)
     sess.close()
     return warnings_out
@@ -1297,9 +1336,12 @@ def run_daily_scan(
     lines.append("\nExecution Rules for Tomorrow (Engine #1 Champion v3 — U5 + Amihud<=1.0x):")
     lines.append("  1. Entry: 09:30 AM Marketable Limit Buy (LTP+0.10%, <=MaxBuy). Skip if >8x news/circuit frenzy spike.")
     lines.append("  2. Pre-Buy Check: No Qtr Result/Board Meeting in next 3 days, Circuit >= 10%, Spread <= 0.15%.")
-    lines.append("  3. On Fill: Immediately place Broker Hard SL-Limit at Hard_SL (Limit 0.3% below trigger).")
+    lines.append("  3. On Fill: Immediately place the Broker Hard SL at Hard_SL. Use SL-M (market) if your broker has it:")
+    lines.append("     an SL-Limit 0.3% below the trigger does NOT fill when the stock opens below it.")
+    lines.append("     Every morning 09:15-09:20: if a stock opened below its Hard SL and the order is still pending,")
+    lines.append("     sell it at market (the backtest exits at that open price).")
     lines.append("  4. Day-1 15:10 PM (M6): If Close < Intraday VWAP AND <= Entry - 1.0*ATR -> Exit INTRADAY (0.025% STT).")
-    lines.append("  5. At Book50% (+2.2 ATR): Book 50% Qty & move Broker HARD SL-Limit of remaining 50% to Entry * 1.006!")
+    lines.append("  5. At Book50% (+2.2 ATR): Book 50% Qty & move the Broker Hard SL of the remaining 50% to Entry * 1.006!")
     lines.append("  6. Runner Target: Let remaining risk-free 50% ride to Target (+5.5 ATR) | Max Hold: 50 Trading Days (exit 1d before Qtr Result).")
     lines.append("  7. Crash Shield: If evening Breadth20 drops < 35% (RED) -> Exit underwater open trades next morning at 09:30 AM (T+1).")
     lines.append("  8. Mid-Trade Dump: Pass --open SYM:ENTRY:QTY daily -> If 🚨 INST. or PROFIT DELIVERY DUMP triggers, exit at 09:30 AM (T+1).")

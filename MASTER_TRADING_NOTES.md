@@ -140,3 +140,24 @@ python3 daily_scanner_vps.py --capital 100000 --conservative
 python3 daily_scanner_vps.py --capital 100000 --half-risk
 python3 daily_scanner_vps.py --capital 100000 --no-amihud
 ```
+
+---
+
+## 6. नया VPS: पहले पूरा DB copy करें
+- सबसे सही तरीका: अपना पूरा `data/trading_upstox.db` (2020 से अब तक) VPS के `data/` में copy करें।
+- खाली DB पर `daily_scanner_vps.py` सिर्फ़ ~190 दिन के bhavcopy लाता है। Engine #1 के लिए यह काफ़ी है, पर Engine #3 को 300+ और Engine #4 को 1,000+ sessions चाहिए। कम इतिहास पर दोनों scanner चेतावनी देते हैं।
+- Corporate actions: अगर `corp_actions` में सबसे पुरानी तारीख 400 दिन से नई है (खाली या पुराना 200-दिन वाला DB), तो scanner अपने-आप 5 साल का इतिहास 1-1 साल के टुकड़ों में ले आता है।
+
+## 7. रोज़ की checklist (2 मिनट)
+**सुबह 09:15–09:20**
+1. कोई stop-loss order अटका तो नहीं? शेयर stop से नीचे खुला और order pending है → उसी समय market पर बेचें (backtest उसी open भाव पर बेचता है)। Broker में SL-M हो तो वही लगाएँ।
+2. कल के scanner के BUY: 09:30 पर limit order, MaxBuy से ऊपर नहीं।
+3. Engine #4: stop सिर्फ़ closing price पर देखा जाता है, दिन में GTT नहीं लगाना।
+
+**शाम 18:30 के बाद**
+1. सभी खुली positions `--open` में डालें (Engine #1: `SYM:ENTRY:QTY`, Engine #4: `SYM:QTY:ENTRY_DATE`)। भूल गए तो exit alert नहीं आएगा।
+2. `TRADE_DIARY_TEMPLATE.csv` की copy (`trade_diary.csv`) में हर BUY / SELL / छोड़ा हुआ trade लिखें।
+
+## 8. Trade diary क्यों
+- **असली खर्च:** scanner का भाव और आपका असली भाव, दोनों लिखें। 20 trades के बाद औसत फ़र्क देखें। Backtest Engine #1 पर 0.08% और Engine #4 पर 0.15% मानता है।
+- **छोड़े हुए trades:** ASM / 5% circuit / result की वजह से छोड़ा trade भी लिखें (`action=SKIP`)। Backtest ने ये trades लिए थे, और Engine #1 की 57% कमाई सिर्फ़ 10 trades से आई। 6 महीने बाद देखें कि छोड़े गए trades फ़ायदे में जाते या नुकसान में।

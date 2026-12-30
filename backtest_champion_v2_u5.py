@@ -667,7 +667,9 @@ def main() -> None:
     if has_ren_t:
         for osym, csym in conn.execute("SELECT old_sym, canonical_sym FROM symbol_renames").fetchall():
             canon_to_aliases.setdefault(csym, []).append(osym)
-    up_syms = {r[0] for r in conn.execute("SELECT DISTINCT symbol FROM upstox_1m").fetchall()}
+    # upstox_1m exists only in the research DB; a DB built by daily_scanner_vps.py on a VPS has no such table.
+    has_up = conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='upstox_1m'").fetchone()
+    up_syms = {r[0] for r in conn.execute("SELECT DISTINCT symbol FROM upstox_1m").fetchall()} if has_up else set()
     fo_leaks = [r["symbol"] for _, r in tdf_main.iterrows() if r["inst_class"] == "STOCK" and r["symbol"] in get_fo_set(r["sig_dt"])]
     eq_etf_leaks = [r["symbol"] for _, r in tdf_main.iterrows() if r["inst_class"] == "EQ_ETF" or r["symbol"] in ("SETFNIF50", "SBINIFTY50")]
     split_exits = (tdf_main["rsn"] == "SPLIT").sum()
@@ -694,7 +696,7 @@ def main() -> None:
     print(f"\n=== 4. TRADE FORENSIC AUDIT ({len(tdf_main)} TRADES) ===")
     print(
         f"  F&O Signal Leakage: {len(fo_leaks)} | Disguised EQ_ETF Leaks: {len(eq_etf_leaks)} | "
-        f"Split Exits: {split_exits} | Upstox 1m Verified: {up_checked}/{len(tdf_main)} | Hidden Splits During Hold: {len(up_mismatches)}"
+        f"Split Exits: {split_exits} | Upstox 1m Verified: {f'{up_checked}/{len(tdf_main)}' if has_up else 'N/A (no upstox_1m table)'} | Hidden Splits During Hold: {len(up_mismatches)}"
     )
     assert len(fo_leaks) == 0 and len(eq_etf_leaks) == 0 and len(up_mismatches) == 0, "Trade forensic audit failed!"
 

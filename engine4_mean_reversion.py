@@ -342,6 +342,14 @@ def run_scan(capital: float, as_of: str | None, open_pos: dict, p: Params, db_pa
     first = conn.execute(
         "SELECT MIN(dt) FROM (SELECT DISTINCT dt FROM eod_bhav WHERE dt <= ? ORDER BY dt DESC LIMIT ?)", (latest, n_sessions)
     ).fetchone()[0]
+    n_have = conn.execute("SELECT COUNT(DISTINCT dt) FROM eod_bhav WHERE dt >= ? AND dt <= ?", (first, latest)).fetchone()[0]
+    min_need = 1000 if p.mode == "panic" else 250
+    if n_have < min_need:
+        warnings = list(warnings) + [
+            f"only {n_have} sessions of history (needs >= {min_need}; the backtest used the full history): "
+            f"{'EMA' if p.mode == 'panic' else 'SMA'}{p.trend_sma} can differ from the backtest. "
+            "Copy the full trading_upstox.db to this VPS."
+        ]
     piv = E3.load_panel(conn, first, latest, dsv.ETF_MASTER_PATH)
     renames = E3.load_renames(conn)
     attach_etf(piv, dsv.ETF_MASTER_PATH, renames)
@@ -388,6 +396,8 @@ def run_scan(capital: float, as_of: str | None, open_pos: dict, p: Params, db_pa
         show = c.head(8).copy()
         show["Action"] = ["BUY" if i < n_new else "-" for i in range(len(show))]
         show["Qty"] = [int((capital / p.max_pos) / x) if a == "BUY" else "" for x, a in zip(show["close"], show["Action"])]
+        # The backtest also skips a pick that does not fit one slot (it does not move down the list).
+        show["Action"] = ["SKIP (price > slot)" if a == "BUY" and q == 0 else a for a, q in zip(show["Action"], show["Qty"])]
         tbl = pd.DataFrame({"Symbol": show["nse_symbol"], "Close": show["close"].round(2), "RSI2": show["rsi2"].round(1),
                             "Turn20dCr": show["turn_cr"].round(1), "Action": show["Action"], "Qty": show["Qty"]})
         lines.append(tbl.to_string(index=False))
@@ -396,7 +406,9 @@ def run_scan(capital: float, as_of: str | None, open_pos: dict, p: Params, db_pa
     lines.append("\nExecution Rules (Engine #4):")
     lines.append("  1. BUY at the next open (09:15-09:20, limit <= open +0.5%). Skip a stock locked at upper circuit.")
     lines.append(f"  2. SELL at the next open when the close is above {'EMA' if p.mode == 'panic' else 'SMA'}{p.exit_sma}, after {p.max_hold} sessions, "
-                 f"or {p.stop_pct:.0%} below entry.")
+                 f"or the CLOSE is {p.stop_pct:.0%} below entry.")
+    lines.append("     The stop is checked on the closing price, exactly like the backtest: no intraday GTT / SL order.")
+    lines.append("     The scanner counts the sessions only if --open has the ENTRY_DATE.")
     lines.append(f"  3. Max {p.max_pos} stocks, each ≈ capital / {p.max_pos}; max {p.max_new_per_day} new buys a day.")
     lines.append("  4. Pass every holding with --open SYM:QTY:ENTRY_DATE so the exit rules can be checked.")
     report = "\n".join(lines)
