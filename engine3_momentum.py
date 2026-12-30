@@ -14,6 +14,9 @@ Rules (fixed before testing; the backtest also shows a walk-forward and a parame
   (the sell is tried again the next day).
 - Regime filter (optional, --regime): `breadth50` = all cash when fewer than 45% of liquid stocks close above
   their EMA50; `trend200` = all cash when NIFTYBEES closes below its 200-day average. Default: none.
+- Volatility target (optional, --vol-target 0.15): at each rebalance invest min(1, 15% / volatility of the new
+  equal-weight basket over the last 63 sessions) of capital; holdings more than 25% off their target are resized.
+  Backtest 2021-04..2026-12: max drawdown about halves (-36% -> ~-19%), CAGR about 32% -> ~22%.
 - Idle cash: LIQUIDBEES / LIQUIDCASE.
 
 Data: the same SQLite as daily_scanner_vps.py (eod_bhav, corp_actions, symbol_renames, nse_holidays), refreshed from
@@ -60,9 +63,30 @@ class Params:
     min_turn_cr: float = 25.0
     min_price: float = 50.0
     regime: str = "none"  # none | breadth50 | trend200
+    vol_target: float = 0.0  # e.g. 0.15: invest min(1, 15% / basket volatility) of capital; 0 = always 100%
+    vt_lookback: int = 63
 
     def label(self) -> str:
-        return f"{self.lookback_m}-{self.skip_m}M Top{self.top_n} {self.regime}"
+        vt = f" VT{self.vol_target * 100:.0f}%" if self.vol_target else ""
+        return f"{self.lookback_m}-{self.skip_m}M Top{self.top_n} {self.regime}{vt}"
+
+
+VT_BAND = 0.25  # with a volatility target, resize a held stock only when it is more than 25% off its target value
+
+
+def exposure(piv: dict, dt: str, p: Params, basket: list[str]) -> tuple[float, float]:
+    """(share of capital to invest, annualised volatility) for the equal-weight `basket` over the last
+    p.vt_lookback sessions up to `dt` (only past data). (1.0, nan) without a volatility target."""
+    if not p.vol_target or not basket:
+        return 1.0, float("nan")
+    ac = piv["adj_close"]
+    i = ac.index.get_loc(dt)
+    win = ac.iloc[max(0, i - p.vt_lookback): i + 1][[b for b in basket if b in ac.columns]]
+    r = win.pct_change(fill_method=None).iloc[1:].mean(axis=1, skipna=True)
+    vol = float(r.std() * np.sqrt(250.0)) if len(r) > 10 else float("nan")
+    if not np.isfinite(vol) or vol <= 0:
+        return 1.0, vol
+    return min(1.0, p.vol_target / vol), vol
 
 
 # --- Corporate-action price adjustment ---
@@ -286,6 +310,8 @@ def simulate(piv: dict, p: Params, *, capital: float = 500_000.0, start: str, en
     last_px: dict[str, float] = {}
     pend_sell: set[str] = set()
     pend_buy: list[str] = []
+    pend_rebal, pend_expo = False, 1.0
+    expo_hist: list[tuple[str, float]] = []
     eq, trades = [], []
     n_charges = 0.0
     blocked = {"buy_upper": 0, "sell_lower": 0, "missing_exit": 0}
@@ -317,9 +343,38 @@ def simulate(piv: dict, p: Params, *, capital: float = 500_000.0, start: str, en
                 continue
             sell(sym, ao_row[sym] * (1.0 - slip), dt, "rebalance")
             pend_sell.discard(sym)
+        if pend_rebal and p.vol_target:
+            equity = cash + sum(q["qty"] * last_px.get(s, 0.0) for s, q in pos.items())
+            target = equity * pend_expo / p.top_n
+            for sym in list(pos):
+                if pd.isna(o_row.get(sym)) or o_row[sym] == h_row[sym] == l_row[sym]:
+                    continue  # no fill on a circuit-locked open
+                px = ao_row[sym]
+                q = pos[sym]
+                cur = q["qty"] * px
+                if cur > target * (1 + VT_BAND):
+                    n = math.floor((cur - target) / px)
+                    if 0 < n < q["qty"] and n * px >= MIN_ORDER:
+                        part_cost = q["cost"] * n / q["qty"]
+                        value = n * px * (1.0 - slip)
+                        chg = charges(part_cost, value, False, "STOCK") + brokerage * 1.18
+                        cash += value - chg
+                        n_charges += chg
+                        trades.append({"symbol": sym, "entry_dt": q["dt"], "exit_dt": dt, "cost": round(part_cost, 2),
+                                       "value": round(value, 2), "net": round(value - part_cost - chg, 2), "why": "vol-trim"})
+                        q["qty"] -= n
+                        q["cost"] -= part_cost
+                elif cur < target * (1 - VT_BAND):
+                    buy_px = px * (1.0 + slip)
+                    n = math.floor(min(target - cur, cash * 0.995) / buy_px)
+                    if n > 0 and n * buy_px >= MIN_ORDER:
+                        cash -= n * buy_px
+                        q["qty"] += n
+                        q["cost"] += n * buy_px
+        pend_rebal = False
         if pend_buy:
             equity = cash + sum(q["qty"] * last_px.get(s, 0.0) for s, q in pos.items())
-            target = equity / p.top_n
+            target = equity * (pend_expo if p.vol_target else 1.0) / p.top_n
             for sym in pend_buy:
                 if pd.isna(o_row.get(sym)):
                     continue
@@ -351,10 +406,13 @@ def simulate(piv: dict, p: Params, *, capital: float = 500_000.0, start: str, en
             s, b, _ = plan(piv, dt, p, set(pos))
             pend_sell = set(s)
             pend_buy = b
+            pend_expo, _ = exposure(piv, dt, p, [x for x in pos if x not in pend_sell] + b)
+            pend_rebal = True
+            expo_hist.append((dt, pend_expo))
     e = pd.DataFrame(eq, columns=["dt", "equity", "n_pos"]).set_index("dt")
     t = pd.DataFrame(trades)
     return {"equity": e["equity"], "n_pos": e["n_pos"], "trades": t, "charges": n_charges, "blocked": blocked,
-            "params": p}
+            "params": p, "exposure": pd.Series(dict(expo_hist))}
 
 
 def metrics(eq: pd.Series, capital: float | None = None) -> dict:
@@ -445,7 +503,8 @@ def run_scan(capital: float, as_of: str | None, open_pos: dict[str, int], p: Par
     conn.close()
     held = {renames.get(s, s): q for s, q in open_pos.items()}
     sell, buy, rk = plan(piv, latest, p, set(held))
-    target_val = capital / p.top_n
+    expo, bvol = exposure(piv, latest, p, [x for x in held if x not in sell] + buy)
+    target_val = capital * expo / p.top_n
     off = risk_off(piv, latest, p)
     b50 = piv["breadth50"].get(latest)
 
@@ -455,6 +514,9 @@ def run_scan(capital: float, as_of: str | None, open_pos: dict[str, int], p: Par
         f"Breadth50: {b50 * 100:.1f}% | NIFTYBEES < 200DMA: {'YES' if piv['nifty_below_200'].get(latest, False) else 'NO'} | "
         f"Regime Filter: {p.regime} -> {'RISK-OFF 🛑 (100% LIQUIDBEES)' if off else 'INVESTED ✅'}"
     )
+    if p.vol_target:
+        lines.append(f"Volatility Target {p.vol_target * 100:.0f}%: basket vol {bvol * 100:.1f}% -> INVEST {expo * 100:.0f}% "
+                     f"(₹{capital * expo:,.0f}), rest ₹{capital * (1 - expo):,.0f} in LIQUIDBEES")
     if month_end:
         lines.append(f"📅 REBALANCE DAY: last NSE session of the month -> place orders at the open on {next_session}")
     else:
@@ -483,6 +545,11 @@ def run_scan(capital: float, as_of: str | None, open_pos: dict[str, int], p: Par
             for sym, q in held.items():
                 rnk = (list(rk.index).index(sym) + 1) if sym in rk.index else None
                 act = "🚨 SELL at next open" if sym in sell else "HOLD ✅"
+                if sym not in sell and p.vol_target and sym in piv["close"].columns and q:
+                    px = float(piv["close"].at[latest, sym])
+                    tq = int(target_val / px)
+                    if abs(q * px - target_val) > VT_BAND * target_val:
+                        act = f"RESIZE to qty {tq} ({'trim' if q > tq else 'add'} {abs(q - tq)}) at next open"
                 lines.append(f"  - {sym}: Qty={q} | Rank {rnk or 'not eligible'} -> {act}")
         if month_end:
             lines.append("\nOrders for the next open:")
@@ -510,13 +577,14 @@ def main() -> None:
     ap.add_argument("--allow-stale", action="store_true")
     ap.add_argument("--top", type=int, default=20)
     ap.add_argument("--regime", choices=["none", "breadth50", "trend200"], default="none")
+    ap.add_argument("--vol-target", type=float, default=0.0, help="e.g. 0.15 = invest min(1, 15%% / basket vol)")
     ap.add_argument("--db", default=None, help="SQLite path (default: daily_scanner_vps.DB_PATH)")
     a = ap.parse_args()
     if a.capital <= 0:
         raise ValueError("--capital must be > 0")
     import daily_scanner_vps as dsv
 
-    run_scan(a.capital, a.date, _parse_open(a.open), Params(top_n=a.top, regime=a.regime),
+    run_scan(a.capital, a.date, _parse_open(a.open), Params(top_n=a.top, regime=a.regime, vol_target=a.vol_target),
              Path(a.db) if a.db else dsv.DB_PATH, sync=not a.no_fetch, allow_stale=a.allow_stale)
 
 

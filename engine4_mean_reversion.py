@@ -16,7 +16,13 @@ Rules (fixed before testing; the backtest also shows a parameter grid, a walk-fo
 Prices are adjusted for bonus, split, consolidation and demerger (engine3_momentum.load_panel), so a corporate
 action never looks like a crash. Data: the same SQLite as daily_scanner_vps.py, refreshed from NSE unless --no-fetch.
 
-⚠️ Research engine: after delivery charges (STT 0.1% each side) it earned ~10.8% a year 2021-26 with a -16% drawdown,
+DEFAULT --mode panic (R9c, first found by Gemini): buys ONLY on market-panic days (Breadth20 < 30% of liquid
+stocks above EMA20), non-F&O stocks >= ₹25 Cr above their EMA200 with RSI(2) < 15 and a 3-day fall of >= 5%; max 5
+stocks; exit at the next open after a close above EMA5, a close 10% below entry, or 10 sessions. Idle ~75% of the
+time. Backtest 2021-04..2026-12 (total-return prices, 0.15% slippage, before tax): ~23% CAGR, max DD ~-17%, every year
+positive, correlation -0.02 with Engine #1 (reports/allweather/REPORT.md).
+
+--mode daily (RSI-2 every day): ⚠️ research only. After delivery charges (STT 0.1% each side) it earned ~10.8% a year 2021-26 with a -16% drawdown,
 below Nifty, and it lowered every mix of Engines #1-#3 (reports/engine4/REPORT.md). Not part of run_all_engines_vps.py.
 
 Usage (cron after daily_scanner_vps.py, e.g. 19:15 IST daily; orders at the next open):
@@ -54,10 +60,19 @@ class Params:
     min_turn_cr: float = 25.0
     min_price: float = 50.0
     universe: str = "stocks"  # stocks | etf (domestic equity + gold/silver ETFs: ~0.04% charges instead of ~0.25%)
+    mode: str = "daily"  # daily | panic (R9c: buy only when market breadth collapses)
+    panic_b20: float = 0.30  # panic mode: fewer than 30% of liquid stocks above their EMA20
+    drop3: float = -0.05  # panic mode: stock fell at least 5% in 3 sessions
 
     def label(self) -> str:
+        if self.mode == "panic":
+            return (f"PANIC R9c (Breadth20<{self.panic_b20:.0%}, non-F&O, RSI2<{self.rsi_entry:g}, 3d<={self.drop3:.0%}, "
+                    f"EMA5-exit, hold<={self.max_hold}, max{self.max_pos}, stop{self.stop_pct:.0%})")
         return (f"{self.universe.upper()} RSI2<{self.rsi_entry:g} SMA{self.exit_sma}-exit hold<={self.max_hold} "
                 f"max{self.max_pos} stop{self.stop_pct:.0%}")
+
+
+PANIC = Params(mode="panic", rsi_entry=15.0, max_pos=5, max_new_per_day=5, max_hold=10, stop_pct=0.10)
 
 
 INTL_PAT = "MON100|MAFANG|HNGSNGBEES|MASPTOP50|MONQ50|MAHKTECH|EBBETF|NASDAQ|HANGSENG|FANG|SP500"
@@ -91,10 +106,33 @@ def attach_etf(piv: dict, master_path: Path, renames: dict[str, str]) -> dict:
     return piv
 
 
+def attach_fo(piv: dict, conn, renames: dict[str, str]) -> dict:
+    """piv["fo_mask"]: True where a stock is in that day's NSE F&O list (latest list on or before the day)."""
+    rows = conn.execute("SELECT dt, symbol FROM fo_fut WHERE inst_type = 'STF'").fetchall()
+    fo = pd.DataFrame({"dt": [r[0] for r in rows], "symbol": [renames.get(r[1], r[1]) for r in rows]})
+    fo["v"] = True
+    m = fo.drop_duplicates(["dt", "symbol"]).pivot(index="dt", columns="symbol", values="v")
+    m = m.reindex(columns=piv["adj_close"].columns).fillna(False).astype(bool)
+    m = m.reindex(m.index.union(piv["adj_close"].index)).ffill().reindex(piv["adj_close"].index)
+    piv["fo_mask"] = m.fillna(False).astype(bool)
+    return piv
+
+
 def add_signals(piv: dict, p: Params) -> dict:
     """Signal pivots for parameters `p` (cached on the panel by the parts that depend on p)."""
     ac = piv["adj_close"]
-    key = ("e4", p.universe, p.trend_sma, p.exit_sma, p.min_turn_cr, p.min_price)
+    key = ("e4", p.mode, p.universe, p.trend_sma, p.exit_sma, p.min_turn_cr, p.min_price, p.panic_b20)
+    if p.mode == "panic" and key not in piv:
+        funds = ac.columns.isin(piv["funds"])
+        liquid = (piv["med_turn_20d"] >= 2000.0) & piv["is_eq"] & ~funds
+        b20 = ((ac > ac.ewm(span=20, adjust=False).mean()) & liquid).sum(axis=1) / liquid.sum(axis=1).replace(0, np.nan)
+        hist = ac.notna().cumsum()
+        elig = (piv["is_eq"] & ~funds & ~piv["fo_mask"] & (piv["med_turn_20d"] >= p.min_turn_cr * 100.0)
+                & (piv["close"] >= p.min_price) & ~piv["bad_12m"] & (hist >= 220)
+                & (ac > ac.ewm(span=p.trend_sma, adjust=False).mean()))
+        elig = elig.mul(b20 < p.panic_b20, axis=0).astype(bool)
+        piv[key] = {"elig": elig, "sma_x": ac.ewm(span=p.exit_sma, adjust=False).mean(),
+                    "ret3": ac / ac.shift(3) - 1.0, "breadth20": b20}
     if key not in piv:
         sma_t = ac.rolling(p.trend_sma, min_periods=p.trend_sma).mean()
         sma_x = ac.rolling(p.exit_sma, min_periods=p.exit_sma).mean()
@@ -130,6 +168,8 @@ def candidates(piv: dict, sig: dict, dt: str, p: Params, held: set[str]) -> pd.D
     """Oversold stocks on `dt` in uptrends, most oversold first."""
     r = sig["rsi2"].loc[dt]
     ok = sig["elig"].loc[dt] & (r < p.rsi_entry) & ~r.index.isin(list(held))
+    if p.mode == "panic":
+        ok &= sig["ret3"].loc[dt] <= p.drop3
     out = pd.DataFrame({"rsi2": r[ok], "close": piv["close"].loc[dt][ok],
                         "turn_cr": piv["med_turn_20d"].loc[dt][ok] / 100.0,
                         "nse_symbol": piv["nse_symbol"].loc[dt][ok]})
@@ -141,7 +181,7 @@ def exit_reason(piv: dict, sig: dict, dt: str, p: Params, sym: str, entry_adj: f
     if pd.isna(c):
         return None
     if c > sig["sma_x"].at[dt, sym]:
-        return f"close>SMA{p.exit_sma}"
+        return f"close>{'EMA' if p.mode == 'panic' else 'SMA'}{p.exit_sma}"
     if p.stop_pct > 0 and c <= entry_adj * (1 - p.stop_pct):
         return f"stop -{p.stop_pct:.0%}"
     if held_days >= p.max_hold:
@@ -296,12 +336,16 @@ def run_scan(capital: float, as_of: str | None, open_pos: dict, p: Params, db_pa
             print(f"🛑 STALE DATA: DB latest {latest}, expected {expected}. Run again later or pass --allow-stale.",
                   file=sys.stderr)
             raise SystemExit(2)
+    # Panic mode uses EMA200: 1,300 sessions make it equal to the backtest's full-history EMA200 (weight left on the
+    # first day 0.99^1300 ≈ 2e-6); daily mode uses SMA200 and needs 400.
+    n_sessions = 1300 if p.mode == "panic" else 400
     first = conn.execute(
-        "SELECT MIN(dt) FROM (SELECT DISTINCT dt FROM eod_bhav WHERE dt <= ? ORDER BY dt DESC LIMIT 400)", (latest,)
+        "SELECT MIN(dt) FROM (SELECT DISTINCT dt FROM eod_bhav WHERE dt <= ? ORDER BY dt DESC LIMIT ?)", (latest, n_sessions)
     ).fetchone()[0]
     piv = E3.load_panel(conn, first, latest, dsv.ETF_MASTER_PATH)
     renames = E3.load_renames(conn)
     attach_etf(piv, dsv.ETF_MASTER_PATH, renames)
+    attach_fo(piv, conn, renames)
     conn.close()
     sig = add_signals(piv, p)
     dates = piv["dates"]
@@ -327,14 +371,18 @@ def run_scan(capital: float, as_of: str | None, open_pos: dict, p: Params, db_pa
                 days, entry_adj = 0, piv["adj_close"].at[latest, sym]
             why = exit_reason(piv, sig, latest, p, sym, float(entry_adj), days)
             c, sx = piv["close"].at[latest, sym], sig["sma_x"].at[latest, sym]
-            lines.append(f"  - {sym}: Qty={qty} | Close {c:.2f} vs SMA{p.exit_sma} {sx:.2f} | held {days} sessions -> "
+            lines.append(f"  - {sym}: Qty={qty} | Close {c:.2f} vs {'EMA' if p.mode == 'panic' else 'SMA'}{p.exit_sma} {sx:.2f} | held {days} sessions -> "
                          + (f"🚨 SELL at next open ({why})" if why else "HOLD ✅"))
             if why:
                 sells.append(sym)
     slots = p.max_pos - len(held) + len(sells)
     n_new = min(p.max_new_per_day, max(0, slots))
     c = candidates(piv, sig, latest, p, set(held))
-    lines.append(f"\nOversold uptrend stocks (RSI2 < {p.rsi_entry:g}, close > SMA{p.trend_sma}): {len(c)} | "
+    if p.mode == "panic":
+        b20 = sig["breadth20"].get(latest)
+        lines.append(f"Market Breadth20: {b20 * 100:.1f}% -> " + ("🚨 PANIC MODE ON (buy oversold non-F&O uptrend stocks)"
+                     if b20 < p.panic_b20 else f"no panic (needs < {p.panic_b20:.0%}); no new buys, keep cash in LIQUIDBEES"))
+    lines.append(f"\nOversold uptrend stocks (RSI2 < {p.rsi_entry:g}, close > {'EMA' if p.mode == 'panic' else 'SMA'}{p.trend_sma}): {len(c)} | "
                  f"free slots {max(0, slots)}/{p.max_pos} | new buys allowed today: {n_new}")
     if not c.empty:
         show = c.head(8).copy()
@@ -347,7 +395,7 @@ def run_scan(capital: float, as_of: str | None, open_pos: dict, p: Params, db_pa
         lines.append("No oversold uptrend stocks today. Keep idle cash in LIQUIDBEES / LIQUIDCASE.")
     lines.append("\nExecution Rules (Engine #4):")
     lines.append("  1. BUY at the next open (09:15-09:20, limit <= open +0.5%). Skip a stock locked at upper circuit.")
-    lines.append(f"  2. SELL at the next open when the close is above SMA{p.exit_sma}, after {p.max_hold} sessions, "
+    lines.append(f"  2. SELL at the next open when the close is above {'EMA' if p.mode == 'panic' else 'SMA'}{p.exit_sma}, after {p.max_hold} sessions, "
                  f"or {p.stop_pct:.0%} below entry.")
     lines.append(f"  3. Max {p.max_pos} stocks, each ≈ capital / {p.max_pos}; max {p.max_new_per_day} new buys a day.")
     lines.append("  4. Pass every holding with --open SYM:QTY:ENTRY_DATE so the exit rules can be checked.")
@@ -365,13 +413,14 @@ def main() -> None:
     ap.add_argument("--no-fetch", action="store_true")
     ap.add_argument("--allow-stale", action="store_true")
     ap.add_argument("--db", default=None)
-    ap.add_argument("--rsi", type=float, default=2.0, help="RSI(2) entry threshold (backtest: 2 was the least bad)")
+    ap.add_argument("--rsi", type=float, default=2.0, help="daily mode RSI(2) entry threshold (backtest: 2 was the least bad)")
+    ap.add_argument("--mode", choices=["daily", "panic"], default="panic", help="panic = R9c market-panic buyer (default)")
     a = ap.parse_args()
     if a.capital <= 0:
         raise ValueError("--capital must be > 0")
     import daily_scanner_vps as dsv
 
-    run_scan(a.capital, a.date, _parse_open(a.open), Params(rsi_entry=a.rsi), Path(a.db) if a.db else dsv.DB_PATH,
+    run_scan(a.capital, a.date, _parse_open(a.open), (PANIC if a.mode == "panic" else Params(rsi_entry=a.rsi)), Path(a.db) if a.db else dsv.DB_PATH,
              sync=not a.no_fetch, allow_stale=a.allow_stale)
 
 
