@@ -12,6 +12,9 @@
 | Engine #2 W3 (5 offsets) | 11.8% – 15.7% | −8.4% से −14.4% | |
 | Shared-Pool v3 + W3 | 18.6% | −5.0% | |
 | Engine #3 Momentum Top-20 (2021-04 से) | 32.0% | **−36.0%** (rebalance दिन बदलने पर −41.6% तक) | 329 trades, Top-10 trades = 69% मुनाफ़ा; re-tuning (walk-forward) सिर्फ़ 11.7% |
+| **ALL-WEATHER 50% v3 + 25% E3 (vol-target 15%) + 25% R9c** | **20.5%** | **−8.1%** | हर साल ≥ +7.9%; torture में 19.0% (`reports/allweather/REPORT.md`) |
+| Engine #4 R9c Panic Buyer (Gemini की खोज) | 22.5% | −17.4% | सिर्फ़ Breadth20 < 30% पर; v3 से correlation −0.015; walk-forward 21.8% |
+| Engine #3 + vol-target 15% | 20.6% | −17.1% | गिरावट आधी (−36% → −17%) |
 | **MIX-GROWTH 60% v3 + 40% E3** | **24.4%** | **−14.6%** | हर साल मुनाफ़ा (2022: +3.6%) |
 | MIX-TRIO 40% v3 + 20% W3 + 40% E3 | 22.9% | −15.6% | |
 | MIX-BALANCED Risk-Parity | 18.1% | −6.7% | |
@@ -19,8 +22,8 @@
 
 | Engine #4 Mean Reversion RSI-2 (research, फेल) | 10.8% | −16.2% | charges से पहले 27.7%; ₹2.54 लाख charges में; हर mix को खराब करता है |
 
-रोज़ का एक command: `python3 run_all_engines_vps.py --capital 500000 --mix growth` (cron 19:15 IST)। Engine #4 इसमें नहीं है
-(`reports/engine4/REPORT.md`)।
+रोज़ का एक command: `python3 run_all_engines_vps.py --capital 500000 --mix allweather` (cron 19:15 IST, default)।
+Engine #4 सिर्फ़ `--mode panic` (R9c) में; रोज़ वाला RSI-2 (`--mode daily`) फेल है (`reports/engine4/REPORT.md`)।
 Engine #3 की पूरी report: `reports/engine3/REPORT.md`।
 
 ---
