@@ -173,9 +173,10 @@ def load_panel(conn: sqlite3.Connection, first_dt: str | None = None, last_dt: s
     seen: set[tuple[str, str, str]] = set()
     for ex_dt, sym, subject, major in ca:
         key = (ex_dt, renames.get(sym, sym))
-        if (key[0], key[1], subject) in seen:  # the same action stored under the old and the new name
+        norm = " ".join(str(subject).split()).lower()
+        if (key[0], key[1], norm) in seen:  # the same action stored under the old and the new name, or re-spaced
             continue
-        seen.add((key[0], key[1], subject))
+        seen.add((key[0], key[1], norm))
         amt = dividend_amount(subject)
         if amt > 0:
             dividend[key] = dividend.get(key, 0.0) + amt
@@ -497,6 +498,12 @@ def run_scan(capital: float, as_of: str | None, open_pos: dict[str, int], p: Par
     first = conn.execute(
         "SELECT MIN(dt) FROM (SELECT DISTINCT dt FROM eod_bhav WHERE dt <= ? ORDER BY dt DESC LIMIT 400)", (latest,)
     ).fetchone()[0]
+    n_have = conn.execute("SELECT COUNT(DISTINCT dt) FROM eod_bhav WHERE dt >= ? AND dt <= ?", (first, latest)).fetchone()[0]
+    if n_have < 300:
+        warnings = list(warnings) + [
+            f"only {n_have} sessions of history: 12-1M momentum needs 273+ and the vol target 63 more. "
+            "Copy the full trading_upstox.db to this VPS."
+        ]
     piv = load_panel(conn, first, latest, dsv.ETF_MASTER_PATH)
     renames = load_renames(conn)
     month_end, next_session = _is_last_session_of_month(conn, latest)
